@@ -432,7 +432,9 @@ def extract_criteria(
         blocks: list[dict] = []
         pdf_pages = 0
         for doc, s, e in sources:
-            if doc.ext == ".pdf" and pdf_pages < MAX_AI_CRITERIA_PAGES:
+            # Providers other than Claude (e.g. a free model chosen for the rulebook builder)
+            # take text only: ``supports_pdf`` is False on those adapters.
+            if doc.ext == ".pdf" and pdf_pages < MAX_AI_CRITERIA_PAGES and getattr(llm, "supports_pdf", True):
                 last = min(e, s + (MAX_AI_CRITERIA_PAGES - pdf_pages) - 1)
                 try:
                     blocks.append(pdf_pages_block(doc.path, s, last))

@@ -757,4 +757,11 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
         store.save_chat("admin", tender_db_id, messages=[], status="idle", progress="")
         return chat_state("admin", tender_db_id)
 
+    # Tender Screener ("Tenders for you"): routes for its service, the apps and the console.
+    from . import screener_routes
+
+    screener_routes.register(client, admin, core=core, client_api=client_api, bid_store=store, connect=connect,
+                             setting=setting, make_llm=make_llm, materialize=materialize, account=account,
+                             owner_of=owner_of)
+
     return client, admin
