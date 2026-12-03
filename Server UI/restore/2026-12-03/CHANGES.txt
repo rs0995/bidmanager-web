@@ -1,0 +1,2 @@
+----
+14:14 2026-12-03 (Bid Agent session) - BidManagerControl.jsx (backed up): new 'Tender Screener' tab (on/off switch, status, AI providers with keys/models/order/test, learned rulebook with approve/edit/reject and evidence, training set with downloaded tenders or uploads, keywords, recent results, screener key).
