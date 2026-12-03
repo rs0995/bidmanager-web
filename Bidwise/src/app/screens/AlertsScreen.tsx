@@ -14,6 +14,7 @@ import {
   Files,
   FolderPlus,
   Paperclip,
+  Target,
 } from 'lucide-react-native';
 import {
   Card,
@@ -39,6 +40,7 @@ const ICONS: Record<AlertKind, typeof Clock3> = {
   prep: Paperclip,
   download: DownloadCloud,
   project: FolderPlus,
+  foryou: Target,
 };
 
 function AlertRow({

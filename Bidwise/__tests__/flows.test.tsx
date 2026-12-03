@@ -94,6 +94,26 @@ const tab = (r: Renderer, label: string) =>
       n.props.accessibilityLabel === label,
   )[0];
 
+describe('tenders for you', () => {
+  it('shows the dashboard card, opens the list, hides a tender and saves interests', async () => {
+    const r = await mount();
+    expect(screenText(r)).toContain('TENDERS FOR YOU');
+    expect(screenText(r)).toContain('1 eligible · 1 borderline');
+    await press(pressable(r, 'Open Tenders for you'));
+    expect(screenText(r)).toContain('Roads: we qualify up to ₹150 Cr; this tender is ₹42.80 Cr.');
+    await press(pressable(r, 'Hide'));
+    expect(screenText(r)).not.toContain('this tender is ₹42.80 Cr');
+    await press(byText(r, 'To check'));
+    expect(screenText(r)).toContain('Check rules');
+    await press(last(r, 'Interests and limits'));
+    expect(screenText(r)).toContain('In your own words');
+    await press(byText(r, 'Our limits'));
+    expect(screenText(r)).toContain('Largest completed works');
+    await press(byText(r, 'Rules'));
+    expect(screenText(r)).toContain('Similar works 1×60% / 2×40% / 3×30%');
+  });
+});
+
 describe('bid agent from the tab bar', () => {
   it('opens the hub from the centre button, finds a tender and chats about it', async () => {
     const r = await mount();

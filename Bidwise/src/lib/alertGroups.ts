@@ -10,6 +10,7 @@ export const ALERT_TITLES: Record<AlertKind, string> = {
   prep: 'Documents pending',
   download: 'Download finished',
   project: 'New project',
+  foryou: 'For you',
 };
 
 /** "22 min ago", "Updated 4 min ago", "2 hours ago" are today; anything else is earlier. */

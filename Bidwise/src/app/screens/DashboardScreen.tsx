@@ -5,6 +5,7 @@ import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import type { CompositeNavigationProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { NextDeadlineCard } from '../../components/dashboard/NextDeadlineCard';
+import { ForYouCard } from '../../components/dashboard/ForYouCard';
 import { PipelineCard } from '../../components/dashboard/PipelineCard';
 import { BookmarksTile, StatTile } from '../../components/dashboard/StatTiles';
 import { SyncBar } from '../../components/dashboard/SyncBar';
@@ -202,6 +203,13 @@ export function DashboardScreen() {
         }
         onSeeMore={() => navigation.navigate('NeedsAttention')}
       />
+
+      {access.active ? (
+        <ForYouCard
+          onOpen={() => navigation.navigate('ForYou')}
+          onOpenItem={it => navigation.navigate('TenderDetail', { id: String(it.id) })}
+        />
+      ) : null}
 
       {access.projects ? (
         <PipelineCard
