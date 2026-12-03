@@ -91,6 +91,24 @@ services:
       - caddy-data:/data
       - caddy-config:/config
 
+  # Tender Screener ("Tenders for you"): picks tenders per user from the scraped data.
+  # Own folder (Tender Screener/), own container; talks to the backend only through
+  # /client/screener-service/* with SCREENER_KEY (create it in the console's Tender
+  # Screener tab). Switched on/off in the console; idles while off. No ports published.
+  screener:
+    build:
+      context: ../../Tender Screener
+    restart: unless-stopped
+    depends_on:
+      - backend
+    mem_limit: 256m
+    environment:
+      BACKEND_URL: http://backend:8080
+      SCREENER_KEY: ${SCREENER_KEY:-}
+      STATE_DIR: /var/lib/screener
+    volumes:
+      - screener-state:/var/lib/screener
+
   # TEMPORARY anti-idle-reclamation shim -- NOT a real workload.
   # Oracle reclaims an Always-Free A1 VM whose CPU/network/memory all stay under 20%
   # utilization (95th percentile) for 7 days straight. This container exists only to
@@ -112,6 +130,7 @@ services:
 
 volumes:
   bidmanager-data:
+  screener-state:
   pgdata:
   caddy-data:
   caddy-config:
