@@ -17,3 +17,5 @@ Fixed project file uploads failing with "HTTP 500" (file label too long for Goog
 02:48 Bid Agent is faster: it reads only what a request needs (e.g. forms without the criteria) and does independent jobs at the same time.
 ----
 03:08 Qualification criteria are now found and read by Claude from the actual tender pages; the agent says when it had to fall back to the basic reader.
+----
+14:23 Tender Screener: 'Tenders for you' in Bidwise and the desktop app, picked per user by department rules (learned from tender documents you choose and approve in the console) against your organisation's limits and interests. Switch it on in the console's Tender Screener tab.

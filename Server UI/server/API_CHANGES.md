@@ -302,3 +302,89 @@ Older one-shot routes (still served): `POST/GET /client/tenders/{id}/bid-pack`, 
 | GET | `/admin/bid-agent/employers` | learned employers: `{org_key, org_name, aliases {role: [terms]}, form_codes, tender_count}` |
 | DELETE | `/admin/bid-agent/employers/{org_key}` | forget an employer (aliases + its form templates) |
 | GET | `/admin/bid-agent/forms?org_key=` | form template library |
+
+## 6. Tender Screener — "Tenders for you" (READY since 2026-12-03)
+
+### Concepts
+- **What it is:** a separate service (folder `Tender Screener/`, compose service `screener` next to
+  the backend) that picks, for each user, the scraped tenders worth looking at, **without reading
+  tender documents**.
+- **Per tender:**
+  - Tender value (₹ Cr) from the listing text.
+  - Work type (building, road, bridge, metro, water_supply, drainage, electrical, mechanical,
+    marine, railway, other): keyword list first, then free AI providers (OpenAI-compatible: Groq,
+    Gemini, OpenRouter, Ollama) in the console's order; "guessed" when all fail.
+  - The approved **rule** for its department and work type: the organisation's own override
+    first, then the shared rulebook.
+  - The **verdict** against the organisation's **Our limits**.
+- **Verdicts:**
+  - `eligible`, or `borderline` (within the margin, default 10%).
+  - `not_eligible`.
+  - `check_rules`: no approved rule. `check_limits`: limits missing. `value_unknown`.
+- **Per user:**
+  - Interests: filters (value range, work types, locations, departments include/exclude) plus
+    free text checked by AI.
+  - `interest` is `yes` / `no` / `""`. Not checked keeps the tender visible.
+- **Rulebook:** learned from training tenders the operator chooses: downloaded scraped tenders, or
+  uploaded documents.
+  - The backend reads their criteria with the Bid Agent reader, using the "reader model" set in the
+    console.
+  - The service turns them into % of value, combines samples, and proposes rules.
+  - Rules apply **only after approval** in the console.
+- **Rule shape:**
+
+  ```json
+  {"similar": {"tiers": [{"count": 1, "pct": 60}, {"count": 2, "pct": 40}, {"count": 3, "pct": 30}]},
+   "turnover": {"basis": "avg|total|fixed", "pct": 30, "years": 5, "amount_cr": 0}}
+  ```
+- **Limits shape** (₹ Cr):
+
+  ```json
+  {"turnover": {"avg_5y_cr", "avg_3y_cr", "total_5y_cr", "total_3y_cr"},
+   "works": {"<work_type>": [largest, 2nd, 3rd]}}
+  ```
+- **When it's off:** the console's ON/OFF switch stops screening; the apps then get
+  `enabled: false` and hide "Tenders for you".
+
+### Client routes (`x-client-key`; 403 `section_forbidden` without `active`)
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/client/screener/status` | `{enabled, last_run, can_edit, work_types}` |
+| GET | `/client/screener/results?verdict=eligible,borderline&since=&include_dismissed=&interested_only=true` | `{enabled, items: [{id, tender_db_id, tender_id, title, organization, location, closing_date, tender_value, verdict, interest, value_cr, max_value_cr, work_type, work_type_source, reasons[], dismissed, evaluated_at}], now}`. Only tenders in the user's sections. Use `since` = previous `now` for alerts. |
+| POST | `/client/screener/results/{tender_db_id}/dismiss?undo=` | Hide / show again for this user. |
+| GET / PUT | `/client/screener/prefs` | `{filters, instructions}`, per user. |
+| GET / PUT | `/client/screener/limits` | `{limits, can_edit, work_types}`; PUT returns 403 `org_admin_only` for members. |
+| GET | `/client/screener/rules` | `{rules (approved, shared), overrides (the organisation's own), can_edit}` |
+| POST / DELETE | `/client/screener/rules[/id]` | The organisation's own override (org admins). |
+
+### Service routes (`x-screener-key`; only the screener service)
+`GET /client/screener-service/config` (on/off, providers with keys, options, keywords, builder, flags, approved
+rules, limits, prefs), `GET .../feed?mode=new|open&after_id=&limit=`, `POST .../results {facts, results}`,
+`POST .../heartbeat`, `GET .../training?status=`, `POST .../read-criteria {training_id}` (runs the criteria reader,
+counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evidence, rules}`.
+
+### Operator routes (`x-admin-key`, under `/admin/bid-agent/screener`)
+| Method | Path | Notes |
+|---|---|---|
+| GET / PUT | `` | `{enabled?, providers?: [{name, label, base_url, model, enabled, api_key?}], options?}`. Keys are write-only: `api_key` absent keeps the stored key, `""` removes it. |
+| POST | `/test-provider` | `{name, title?}` → `{ok, answer|error, ms}` |
+| POST | `/run-now`, `/rescreen` | Flags the service picks up within a minute. |
+| POST | `/key` | Creates or rotates the screener key (shown once). Put it in `deploy/oci/.env` as `SCREENER_KEY`. |
+| GET / PUT | `/keywords` | Work-type keyword lists. |
+| GET / POST | `/rules?status=` / `/rules` | `status`: proposed, changed, varies, approved, rejected. POST adds a rule by hand (proposed). |
+| PUT / DELETE | `/rules/{id}` | Edit / delete. |
+| POST | `/rules/{id}/approve|reject|relearn` | Approving retires the previous approved rule for that department and work type. |
+| GET | `/rules/{id}/evidence` | Sample tenders, values, tiers, criteria rows and pages, notes. |
+| GET / PUT | `/builder` | `{enabled, reader ('' | 'claude' | provider name), monthly_cap}`, plus `reads_this_month` and `readers`. |
+| POST | `/builder/train` | Read queued training items now. |
+| GET / POST | `/training`, `/training/candidates?q=`, `/training` `{tender_db_id, dept_name?, work_type?, value_cr?, notes?}` | |
+| POST | `/training/upload` | multipart `files[]`, `dept_name`, `work_type`, `value_cr`, `notes`. Stored under `project-files/Bid Agent Library/Rulebook training/`. |
+| PATCH / DELETE / POST | `/training/{id}`, `/training/{id}/reread` | |
+| GET | `/orgs`, `/stats`, `/recent` | |
+
+### Deployment
+- `deploy/oci/compose.yaml` has the new `screener` service. `deploy-backend.sh` copies
+  `Tender Screener/` and starts the service once the VM's compose has it (first time: run it with
+  `--with-compose`).
+- Set `SCREENER_KEY` in `.env`.
+- The service runs on the Python standard library only.

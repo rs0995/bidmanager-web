@@ -1,2 +1,7 @@
 ----
 14:14 2026-12-03 (Bid Agent session) - BidManagerControl.jsx (backed up): new 'Tender Screener' tab (on/off switch, status, AI providers with keys/models/order/test, learned rulebook with approve/edit/reject and evidence, training set with downloaded tenders or uploads, keywords, recent results, screener key).
+----
+14:23 2026-12-03 (Bid Agent session) - Request: an agent that picks tenders of interest from the scraped data by a rulebook learned from tender documents, on/off from the console.
+- server/bid_agent/: screener_store.py, screener_routes.py (service / app / console routes), openai_compat.py (free AI providers; non-Claude criteria reader), criteria.py (text-only readers). No changes to api_server.py or client_api.py.
+- server/API_CHANGES.md (backed up): new section 6 Tender Screener.
+- New folder Tender Screener/ (service), deploy/oci compose service 'screener', deploy-backend.sh copies it.
