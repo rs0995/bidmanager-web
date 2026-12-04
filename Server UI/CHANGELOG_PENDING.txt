@@ -11,3 +11,4 @@ Bid Agent and Tender Screener merged into one "Tender AI" tab (Overview, AI prov
 2026-11-07 03:08  Qualification criteria are now found and read by Claude from the actual tender pages; the agent says when it had to fall back to the basic reader.
 ----
 2026-12-03 14:23  Tender Screener: 'Tenders for you' in Bidwise and the desktop app, picked per user by department rules (learned from tender documents you choose and approve in the console) against your organisation's limits and interests. Switch it on in the console's Tender Screener tab.
+Tender AI: one "AI models" list for the agent and the screener, with Add model for any OpenAI-compatible API (the agent switches to it after the server update).

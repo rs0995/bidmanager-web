@@ -3734,6 +3734,10 @@ function ScreenerStatus({ s, toast }) {
   );
 }
 
+// Rows the server always lists; removing one would only bring it back, so they can't be removed.
+const AI_DEFAULT_ROWS = ['groq', 'gemini', 'openrouter', 'ollama', 'anthropic', 'openai'];
+const aiSlug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'model';
+
 function ScreenerProviders({ cfg, setCfg, call, toast }) {
   const [rows, setRows] = useState(() => (cfg.providers || []).map((p) => ({ ...p, api_key: undefined, keyIn: '' })));
   const [opts, setOpts] = useState(cfg.options || {});
@@ -3741,12 +3745,25 @@ function ScreenerProviders({ cfg, setCfg, call, toast }) {
   const [tests, setTests] = useState({});
   const set = (i, patch) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   const move = (i, d) => setRows((rs) => { const a = [...rs]; const j = i + d; if (j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; });
+  const add = () => setRows((rs) => [...rs, { name: '', label: '', base_url: '', model: '', enabled: true, keyIn: '', isNew: true, tmpId: `new-${Date.now()}` }]);
+  const remove = (i) => setRows((rs) => rs.filter((_, j) => j !== i));
   const save = async () => {
+    // New rows get an internal name from their label: custom-<slug>, unique.
+    const taken = new Set(rows.filter((r) => !r.isNew).map((r) => r.name));
+    const named = rows.map((r) => {
+      if (!r.isNew) return r;
+      let name = `custom-${aiSlug(r.label || r.model)}`;
+      for (let n = 2; taken.has(name); n += 1) name = `custom-${aiSlug(r.label || r.model)}-${n}`;
+      taken.add(name);
+      return { ...r, name };
+    });
+    const bad = named.find((r) => !String(r.label || r.name).trim() || !String(r.base_url || '').trim() || !String(r.model || '').trim());
+    if (bad) { toast('Every model needs a name, a base URL and a model'); return; }
     setSaving(true);
     try {
-      const providers = rows.map((r) => ({ name: r.name, label: r.label || r.name, base_url: r.base_url, model: r.model, enabled: !!r.enabled, ...(r.keyIn ? { api_key: r.keyIn } : r.removeKey ? { api_key: '' } : {}) }));
+      const providers = named.map((r) => ({ name: r.name, label: (r.label || r.name).trim(), base_url: r.base_url.trim(), model: r.model.trim(), enabled: !!r.enabled, ...(r.keyIn ? { api_key: r.keyIn } : r.removeKey ? { api_key: '' } : {}) }));
       const out = await call('', { method: 'PUT', body: { providers, options: { batch_size: Number(opts.batch_size) || 50, rpm: Number(opts.rpm) || 20, borderline_pct: Number(opts.borderline_pct) || 10 } } });
-      setCfg(out); setRows(out.providers.map((p) => ({ ...p, keyIn: '' }))); toast('AI providers saved');
+      setCfg(out); setRows(out.providers.map((p) => ({ ...p, keyIn: '' }))); toast('AI models saved');
     } catch (e) { toast(`Save failed: ${e.message}`); } finally { setSaving(false); }
   };
   const test = async (name) => {
@@ -3757,36 +3774,45 @@ function ScreenerProviders({ cfg, setCfg, call, toast }) {
   const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
   return (
     <Card>
-      <SubHead>Tried in this order; on a rate limit or error the next one is used, then keywords</SubHead>
-      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>Free API keys: Groq — console.groq.com; Google Gemini — aistudio.google.com; OpenRouter — openrouter.ai. Keys are stored on the server and never shown again. Save first, then Test (it uses the saved settings).</p>
+      <SubHead>Used by the agent and the screener, tried in this order; on a rate limit or error the next one is used, then keywords</SubHead>
+      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>API keys: Claude — console.anthropic.com; ChatGPT — platform.openai.com; Google Gemini — aistudio.google.com; Groq — console.groq.com; OpenRouter — openrouter.ai. Add model takes any OpenAI-compatible API (base URL ending in /v1 or similar). Keys are stored on the server and never shown again. Save first, then Test (it uses the saved settings).</p>
       <div style={{ overflowX: 'auto' }}>
-        <table className="w-full" style={{ borderCollapse: 'collapse', minWidth: 900 }}>
-          <thead><tr><th style={th}>On</th><th style={th}>Provider</th><th style={th}>Base URL</th><th style={th}>Model</th><th style={th}>API key</th><th style={th}>Order</th><th style={th}>Test</th></tr></thead>
+        <table className="w-full" style={{ borderCollapse: 'collapse', minWidth: 960 }}>
+          <thead><tr><th style={th}>On</th><th style={th}>Provider</th><th style={th}>Base URL</th><th style={th}>Model</th><th style={th}>API key</th><th style={th}>Order</th><th style={th}>Test</th><th style={th} /></tr></thead>
           <tbody>
             {rows.map((r, i) => (
-              <tr key={r.name}>
+              <tr key={r.tmpId || r.name}>
                 <td style={td}><Toggle checked={!!r.enabled} onChange={(on) => set(i, { enabled: on })} /></td>
-                <td style={td}><div style={{ fontWeight: 500 }}>{r.label || r.name}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{r.name}</Mono></td>
-                <td style={td}><TextIn value={r.base_url} onChange={(x) => set(i, { base_url: x })} w={260} /></td>
-                <td style={td}><TextIn value={r.model} onChange={(x) => set(i, { model: x })} w={200} /></td>
+                <td style={td}>
+                  {AI_DEFAULT_ROWS.includes(r.name)
+                    ? <div style={{ fontWeight: 500 }}>{r.label || r.name}</div>
+                    : <TextIn value={r.label || ''} onChange={(x) => set(i, { label: x })} placeholder="Name, e.g. DeepSeek" w={170} />}
+                  {!r.isNew && <Mono style={{ fontSize: 10.5, color: c.ink40 }}>{r.name}</Mono>}
+                </td>
+                <td style={td}><TextIn value={r.base_url} onChange={(x) => set(i, { base_url: x })} placeholder="https://…/v1" w={260} /></td>
+                <td style={td}><TextIn value={r.model} onChange={(x) => set(i, { model: x })} placeholder="model id" w={200} /></td>
                 <td style={td}>
                   <TextIn type="password" value={r.keyIn} onChange={(x) => set(i, { keyIn: x, removeKey: false })} placeholder={r.api_key_set ? `set (${r.api_key_hint})` : r.name === 'ollama' ? 'not needed' : 'paste key'} w={170} />
                   {r.api_key_set && <button className="ml-2 underline" style={{ fontSize: 11, color: r.removeKey ? c.stamp : c.ink60 }} onClick={() => set(i, { removeKey: !r.removeKey, keyIn: '' })}>{r.removeKey ? 'will remove' : 'remove'}</button>}
                 </td>
                 <td style={td}><Btn size="sm" onClick={() => move(i, -1)} disabled={i === 0}>↑</Btn> <Btn size="sm" onClick={() => move(i, 1)} disabled={i === rows.length - 1}>↓</Btn></td>
                 <td style={td}>
-                  <Btn size="sm" icon={Zap} busy={tests[r.name]?.busy} onClick={() => test(r.name)}>Test</Btn>
+                  <Btn size="sm" icon={Zap} busy={tests[r.name]?.busy} disabled={r.isNew} onClick={() => test(r.name)}>Test</Btn>
                   {tests[r.name] && !tests[r.name].busy && tests[r.name].ok !== undefined && (
                     <div style={{ fontSize: 11, marginTop: 4, color: tests[r.name].ok ? c.seal : c.stamp, maxWidth: 260, wordBreak: 'break-word' }}>
                       {tests[r.name].ok ? `${tests[r.name].ms} ms · ${tests[r.name].answer}` : tests[r.name].error}
                     </div>
                   )}
                 </td>
+                <td style={{ ...td, textAlign: 'right' }}>
+                  {!AI_DEFAULT_ROWS.includes(r.name) && <Btn size="sm" variant="danger" icon={Trash2} onClick={() => remove(i)} />}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <div className="mt-2"><Btn icon={Plus} onClick={add}>Add model</Btn></div>
       <div className="mt-3 flex flex-wrap items-end gap-2">
         <Field label="Titles per AI request" stacked><TextIn value={String(opts.batch_size ?? 50)} onChange={(x) => setOpts((o) => ({ ...o, batch_size: x }))} w={90} /></Field>
         <Field label="Max requests / minute" stacked><TextIn value={String(opts.rpm ?? 20)} onChange={(x) => setOpts((o) => ({ ...o, rpm: x }))} w={90} /></Field>
@@ -4363,6 +4389,8 @@ function TenderAIPanel({ toast, base, adminKey }) {
   const a = useBidAgent(base, adminKey, toast);
   const s = useScreener(base, adminKey, toast, tab === 'overview');
   const cfg = a.state.config || {};
+  // Updated servers run the agent on the screener's model list (one AI setup).
+  const listAI = cfg.ai_source === 'list';
   const sc = s.cfg;
   const today = s.stats?.today || {};
   const v = today.verdicts || {};
@@ -4400,10 +4428,16 @@ function TenderAIPanel({ toast, base, adminKey }) {
           {agentGate(
             <Card>
               <SubHead>Agent</SubHead>
-              <RegisterRow label="Provider" value={(BID_AGENT_PROVIDERS.find((p) => p.value === (cfg.provider || 'anthropic')) || {}).label || cfg.provider} />
-              <RegisterRow label="API key" value={cfg.api_key_set ? (cfg.api_key_hint || 'set') : 'not set: keyword reading only'} tone={cfg.api_key_set ? c.seal : c.amber} />
-              <RegisterRow label="Document model" value={cfg.model || cfg.default_model || '—'} />
-              {cfg.default_chat_model && <RegisterRow label="Chat model" value={cfg.chat_model || cfg.default_chat_model} />}
+              {listAI ? (
+                <RegisterRow label="AI" value={cfg.ai_first ? `${cfg.ai_first.label || cfg.ai_first.name} · ${cfg.ai_first.model}` : 'no model on: keyword reading only'} tone={cfg.ai_first ? c.seal : c.amber} />
+              ) : (
+                <>
+                  <RegisterRow label="Provider" value={(BID_AGENT_PROVIDERS.find((p) => p.value === (cfg.provider || 'anthropic')) || {}).label || cfg.provider} />
+                  <RegisterRow label="API key" value={cfg.api_key_set ? (cfg.api_key_hint || 'set') : 'not set: keyword reading only'} tone={cfg.api_key_set ? c.seal : c.amber} />
+                  <RegisterRow label="Document model" value={cfg.model || cfg.default_model || '—'} />
+                  {cfg.default_chat_model && <RegisterRow label="Chat model" value={cfg.chat_model || cfg.default_chat_model} />}
+                </>
+              )}
               <RegisterRow label="Form templates" value={`${a.state.forms.length} (${a.state.forms.reduce((n, f) => n + Math.max(0, (f.use_count || 1) - 1), 0)} reuses)`} />
             </Card>,
           )}
@@ -4414,10 +4448,16 @@ function TenderAIPanel({ toast, base, adminKey }) {
 
       {tab === 'providers' && (
         <>
-          <TaiHead title="Agent model" note="Reads tender documents, prepares bid packs and answers chats" />
-          {agentGate(<AgentAccessCard a={a} />)}
-          <TaiHead title="Screening models" note="Pick 'Tenders for you'; free models tried in order, then keywords" />
+          <TaiHead title="AI models" note="One list for the agent and the screener" />
           {screenerGate(<ScreenerProviders cfg={sc} setCfg={s.setCfg} call={s.call} toast={toast} />)}
+          {/* Older servers: the agent still has its own AI settings until it reads the list above. */}
+          {a.state.config && !listAI && (
+            <>
+              <TaiHead title="Agent model (until the server update)" note="The agent switches to the list above once the server is updated" />
+              <AgentAccessCard a={a} />
+            </>
+          )}
+          {a.state.missing && <AgentMissing onRetry={a.load} />}
         </>
       )}
 

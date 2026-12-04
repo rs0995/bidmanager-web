@@ -28,3 +28,11 @@ SERVER REQUEST (not done — the OCI Server Manager session was not running, mes
  3. Console contract wanted: one combined status call, "start the agent on this screened tender", and any unified AI config shape.
  4. API_CHANGES.md per app: Client UI and Bidwise "Tenders for you" become the agent entry point.
 
+----
+19:20 — Request: Gemini test said "Missing or invalid Authorization header"; the agent and the screener should use the same AI; remove the separate Bid Agent model, use the screener model list with its options, and add an Add button for more models.
+Cause of the Gemini error: the key was not saved in the screener's Gemini row (the test only sends a key saved on that row; the agent's key is separate). Fix: key in the Gemini row, Save, Test.
+Files backed up (2026-12-04 copy) and change:
+ - BidManagerControl.jsx : ScreenerProviders is the shared "AI models" list (agent + screener, in order): Add model (any OpenAI-compatible API; name/base URL/model/key, internal name custom-<slug>), Remove for non-default rows, checks before save, Test disabled until saved. Tender AI > AI providers shows only this list; the old Agent model card shows only until the server reports ai_source "list"; Overview shows the first model then.
+Server side sent to OCI Server Manager (Mac): agent runs on the list (native paths for anthropic/gemini/openai rows), agent keys migrated into rows, rulebook reader on the list, config ai_source/ai_first.
+Status: console done, vite build OK; not checked in a running console.
+
