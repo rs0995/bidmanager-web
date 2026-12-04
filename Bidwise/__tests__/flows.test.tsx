@@ -821,6 +821,25 @@ describe('bidwise flows', () => {
     out = screenText(r);
     expect(out).toContain('Tender details');
     expect(out).toContain('2024_PWD_1031188_1');
+    // A closed tender's refresh reads its status on the portal (no corrigenda check).
+    expect(out).toContain('Tender status');
+    expect(out).toContain('Not checked yet');
+    expect(
+      r.root.findAll(n => n.props.accessibilityLabel === 'Check for updates'),
+    ).toHaveLength(0);
+    await press(last(r, 'Check status'));
+    expect(screenText(r)).toContain('Checking the status on the portal');
+    await ReactTestRenderer.act(
+      () => new Promise<void>(res => setTimeout(res, 1000)),
+    );
+    expect(screenText(r)).toContain('Status unchanged: Technical Bid Opening');
+    // Values can be selected and copied.
+    const copyable = r.root.findAll(
+      n =>
+        n.props.selectable === true &&
+        n.props.children === '2024_PWD_1031188_1',
+    );
+    expect(copyable.length).toBeGreaterThan(0);
   });
 
   it('solves the waiting captcha and clears the More badge', async () => {

@@ -220,11 +220,14 @@ const demoSource: TenderSource = {
       ? { items: [], loading: true, error: null }
       : { items, loading: false, error: null };
   },
-  useTender: id => ({
-    tender: getTender(id) ?? getArchivedTender(id),
-    loading: false,
-    error: null,
-  }),
+  useTender: id => {
+    const archived = getArchivedTender(id);
+    return {
+      tender: getTender(id) ?? (archived && { ...archived, archived: true }),
+      loading: false,
+      error: null,
+    };
+  },
   useTenderDocs: tender => ({ docs: tender?.docs ?? [], loading: false }),
   usePipeline: () => ({ tenders: sampleTenders, loading: false }),
   useTendersByIds: ids => ({

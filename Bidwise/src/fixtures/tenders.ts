@@ -38,6 +38,10 @@ export type Tender = {
   archived?: boolean;
   description?: string;
   opening?: string;
+  /** The portal's tender status / stage, e.g. "AOC" (live only). */
+  status?: string;
+  /** When the server last read the status from the portal (ms). */
+  statusCheckedAt?: number | null;
 };
 
 export const PORTALS: Portal[] = ['MahaTenders', 'eProcure', 'eTenders MH'];

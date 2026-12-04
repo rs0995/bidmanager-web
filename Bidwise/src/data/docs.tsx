@@ -36,6 +36,11 @@ import {
 } from '../fixtures/downloads';
 import type { Tender } from '../fixtures/tenders';
 import { formatDateTime } from '../lib/serverTender';
+import {
+  requestStatusCheck,
+  statusGate,
+  useStatusPending,
+} from '../lib/tenderStatus';
 
 // Tender documents for the screens: each file's state on this device and the actions
 // (download, open, request from the portal, check for updates, export). Demo mode
@@ -63,8 +68,8 @@ export type TenderDocs = {
   loading: boolean;
   /** The server has no files for this tender yet: offer "Request documents". */
   canRequest: boolean;
-  /** A server job (request / re-download / update check) is running. */
-  job: 'request' | 'redownload' | 'update' | null;
+  /** A server job (request / re-download / update check / status check) is running. */
+  job: 'request' | 'redownload' | 'update' | 'status' | null;
   hasCorrupt: boolean;
   /** Files listed on the server that aren't on this device yet. */
   missing: number;
@@ -76,6 +81,11 @@ export type TenderDocs = {
   redownload: () => Promise<string>;
   /** Resolves with a short message for a toast. */
   checkUpdates: () => Promise<string>;
+  /**
+   * Closed / archived tenders: reads the portal's tender status. Resolves when the check
+   * has started (or can't run yet); `onDone` gets the outcome's toast later.
+   */
+  checkStatus: (onDone: (message: string) => void) => Promise<string>;
 };
 
 export type ZipEntry = { name: string; path: string; size: number };
@@ -174,7 +184,27 @@ function useDemoTenderDocs(tender?: Tender): TenderDocs {
     request: async () => 'Requested from the portal',
     redownload: async () => 'Re-download started',
     checkUpdates: async () => 'Tender is up to date',
+    checkStatus: async onDone => {
+      setTimeout(() => onDone('Status unchanged: Technical Bid Opening'), 900);
+      return 'Checking the status on the portal…';
+    },
   };
+}
+
+/** The toast for a finished status check. */
+export function statusMessage(
+  r:
+    | { ok: true; status: string; statusChanged: boolean; resultFiles: number }
+    | { ok: false; error: string },
+) {
+  if (!r.ok) return `Couldn’t check the status: ${r.error}`;
+  if (!r.status) return 'The portal didn’t show a status for this tender';
+  const extra = r.resultFiles
+    ? ` · ${r.resultFiles} result ${r.resultFiles === 1 ? 'file' : 'files'}`
+    : '';
+  return `${r.statusChanged ? 'Status updated' : 'Status unchanged'}: ${
+    r.status
+  }${extra}`;
 }
 
 const demoSource: DocsSource = {
@@ -221,6 +251,7 @@ function useLiveTenderDocs(tender?: Tender): TenderDocs {
   const tid = Number(tender?.id);
   const local = useDocsForTender(tid);
   const job = useDocJob(tid);
+  const statusPending = useStatusPending(tender?.refId ?? '');
   const server = useQuery({
     queryKey: ['tender-docs', tender?.id],
     enabled: Number.isFinite(tid),
@@ -304,7 +335,7 @@ function useLiveTenderDocs(tender?: Tender): TenderDocs {
       items.length === 0 &&
       !tender?.archived &&
       Number.isFinite(tid),
-    job: job?.kind ?? null,
+    job: job?.kind ?? (statusPending ? 'status' : null),
     hasCorrupt: local.some(isCorrupt),
     missing: rows.filter(r => r.state === 'remote' || r.state === 'failed')
       .length,
@@ -349,6 +380,26 @@ function useLiveTenderDocs(tender?: Tender): TenderDocs {
         }.`;
       }
       return run('update');
+    },
+    checkStatus: async onDone => {
+      if (statusPending) return 'Already checking the status';
+      const fresh = await qc.fetchQuery({
+        queryKey: ['tender', tender?.id],
+        queryFn: () => api.tender(tid),
+        staleTime: 0,
+      });
+      const gate = statusGate(fresh as ServerTender);
+      if (!gate.allowed) {
+        const at = (ms: number | null) =>
+          ms ? formatDateTime(new Date(ms).toISOString()) : 'recently';
+        return `Status checked ${at(gate.lastCheckedAt)}. Next check after ${at(
+          gate.nextAt,
+        )}.`;
+      }
+      await requestStatusCheck(fresh as ServerTender, r =>
+        onDone(statusMessage(r)),
+      );
+      return 'Checking the status on the portal…';
     },
   };
 }

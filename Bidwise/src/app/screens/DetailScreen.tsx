@@ -45,7 +45,7 @@ import {
 import { leftLabel } from '../../lib/deadlines';
 import { useBookmarks } from '../../fixtures/bookmarks';
 import { useNotifySettings } from '../../fixtures/notifySettings';
-import { prebidTime } from '../../lib/serverTender';
+import { formatDateTime, prebidTime } from '../../lib/serverTender';
 import {
   getPushPermission,
   requestPushPermission,
@@ -120,6 +120,7 @@ function Cell({
         {label}
       </Text>
       <Text
+        selectable
         numberOfLines={2}
         style={[styles.fieldValue, { color: t.colors.ink }]}
       >
@@ -158,11 +159,14 @@ function GridRow({
 function StackedRow({
   label,
   value,
+  note,
   last,
   right,
 }: {
   label: string;
   value: string;
+  /** A muted line under the value (the status's "Checked …" time). */
+  note?: string;
   last?: boolean;
   /** Shown at the right of the row (the pre-bid meeting's "Remind me" switch). */
   right?: React.ReactNode;
@@ -183,9 +187,12 @@ function StackedRow({
         <Text style={[styles.fieldLabel, { color: t.colors.muted }]}>
           {label}
         </Text>
-        <Text style={[styles.fieldValue, { color: t.colors.ink }]}>
+        <Text selectable style={[styles.fieldValue, { color: t.colors.ink }]}>
           {value || '—'}
         </Text>
+        {note ? (
+          <Text style={[styles.note, { color: t.colors.muted }]}>{note}</Text>
+        ) : null}
       </View>
       {right}
     </View>
@@ -384,12 +391,12 @@ export function DetailScreen() {
         </Text>
         <View style={styles.headActions}>
           <IconButton
-            label="Check for updates"
+            // A closed tender gets no new corrigenda: refresh reads its status instead.
+            label={closed ? 'Check status' : 'Check for updates'}
             onPress={() => {
               if (checking || docs.job) return;
               setChecking(true);
-              docs
-                .checkUpdates()
+              (closed ? docs.checkStatus(toast.show) : docs.checkUpdates())
                 .then(toast.show)
                 .catch(e =>
                   toast.show(`Couldn’t check: ${(e as Error).message}`),
@@ -397,7 +404,11 @@ export function DetailScreen() {
                 .finally(() => setChecking(false));
             }}
           >
-            <Spinning spinning={checking || docs.job === 'update'}>
+            <Spinning
+              spinning={
+                checking || docs.job === 'update' || docs.job === 'status'
+              }
+            >
               <RefreshCw size={18} color={t.colors.inkSoft} />
             </Spinning>
           </IconButton>
@@ -420,10 +431,10 @@ export function DetailScreen() {
         </View>
       </View>
 
-      <Text style={[styles.id, { color: t.colors.accentInk }]}>
+      <Text selectable style={[styles.id, { color: t.colors.accentInk }]}>
         {tender.refId ?? tender.id}
       </Text>
-      <Text style={[styles.title, { color: t.colors.ink }]}>
+      <Text selectable style={[styles.title, { color: t.colors.ink }]}>
         {tender.title}
       </Text>
       {fromProjects && prog ? (
@@ -455,6 +466,21 @@ export function DetailScreen() {
         <GridRow
           left={['Published date', tender.published]}
           right={['Bid opening date', tender.opening ?? '—']}
+        />
+        <StackedRow
+          label="Tender status"
+          value={
+            docs.job === 'status'
+              ? 'Checking on the portal…'
+              : tender.status || (closed ? 'Not checked yet' : '—')
+          }
+          note={
+            tender.statusCheckedAt
+              ? `Checked ${formatDateTime(
+                  new Date(tender.statusCheckedAt).toISOString(),
+                )}`
+              : undefined
+          }
         />
         <StackedRow label="Closing" value={tender.closing} />
         <StackedRow
@@ -569,7 +595,7 @@ export function DetailScreen() {
 
       <Card padding={16} radius="lg" elevation="sm" style={styles.block}>
         <Text style={[styles.h3, { color: t.colors.ink }]}>Scope of work</Text>
-        <Text style={[styles.scope, { color: t.colors.inkSoft }]}>
+        <Text selectable style={[styles.scope, { color: t.colors.inkSoft }]}>
           {project?.description || tender.title}
         </Text>
       </Card>
@@ -851,6 +877,7 @@ const styles = StyleSheet.create({
   },
   pct: { fontFamily: fonts.monoSemibold, fontSize: 13 },
   status: { marginTop: 4, marginBottom: 8 },
+  note: { fontFamily: fonts.regular, fontSize: 11.5, marginTop: 2 },
   headTitle: { fontFamily: fonts.displaySemibold, fontSize: 16 },
   block: { marginBottom: 12 },
   flex: { flex: 1 },

@@ -166,5 +166,7 @@ export function toTender(s: ServerTender, now = Date.now()): Tender {
     archived: s.is_archived,
     description: s.work_description,
     opening: s.opening_date ? formatDateTime(s.opening_date) : undefined,
+    status: s.status || undefined,
+    statusCheckedAt: (Number(s.last_status_checked_at) || 0) * 1000 || null,
   };
 }

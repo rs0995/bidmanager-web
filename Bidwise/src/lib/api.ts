@@ -362,6 +362,12 @@ export const api = {
         body: mode ? { mode } : {},
       },
     ),
+  /** Reads the portal's Tender Stage for a closed / archived tender (polled like a download). */
+  fetchTenderStatus: (tenderId: number | string) =>
+    request<{ job_id: string; created?: boolean }>(
+      `/client/tenders/${Number(tenderId)}/fetch-status`,
+      { method: 'POST', body: {} },
+    ),
   downloadStatus: (tenderId: number | string, jobId: string) =>
     request<{ status: string; error?: string }>(
       `/client/tenders/${Number(

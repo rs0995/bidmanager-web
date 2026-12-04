@@ -1,6 +1,11 @@
 import { hydrateAuth, isSignedIn } from './auth';
 import { hydrateKV } from './kv';
 import { DOCUMENT_KEYS, rehydrateDocuments, resumeJobs } from './documents';
+import {
+  rehydrateTenderStatus,
+  resumeStatusChecks,
+  TENDER_STATUS_KEYS,
+} from './tenderStatus';
 import { QUEUE_KEYS } from './pushQueue';
 import { PROJECT_KEYS, rehydrateProjects } from './sharedProjects';
 import { rehydrateStore, STORE_KEYS } from './store';
@@ -34,6 +39,7 @@ export const ALL_KEYS = [
   ...SYNC_KEYS,
   ...QUEUE_KEYS,
   ...DOCUMENT_KEYS,
+  ...TENDER_STATUS_KEYS,
   ...ALERT_KEYS,
   ...ALERT_CHECK_KEYS,
   ...PUSH_KEYS,
@@ -57,6 +63,7 @@ export async function bootstrapLive() {
   rehydrateStore();
   rehydrateProjects();
   rehydrateDocuments();
+  rehydrateTenderStatus();
   rehydrateAlerts();
   rehydrateOrgRequests();
   rehydrateAccount();
@@ -84,6 +91,7 @@ export async function bootstrapLive() {
       .then(() => maybeAskForPush())
       .catch(() => {});
     resumeJobs();
+    resumeStatusChecks();
     resumeOrgRequests();
   }
 }
