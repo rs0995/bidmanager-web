@@ -68,3 +68,6 @@ Server UI/Push APNs/
 xcuserdata/
 .mac-sync-backup/
 Server UI/server/sim-screenshot.png
+
+# Local tender docs / LLM QC working data (large PDFs; kept out of git)
+Tenders/

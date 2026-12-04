@@ -15,7 +15,9 @@ import { CustomJobEditorScreen } from '../screens/CustomJobEditorScreen';
 import { JobDetailScreen } from '../screens/JobDetailScreen';
 import { LogsScreen } from '../screens/LogsScreen';
 import { OrgDetailScreen } from '../screens/OrgDetailScreen';
+import { ScreenerRuleScreen } from '../screens/ScreenerRuleScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
+import { TenderScreenerScreen } from '../screens/TenderScreenerScreen';
 import { UserDetailScreen } from '../screens/UserDetailScreen';
 import { UserSyncListScreen } from '../screens/UserSyncListScreen';
 import { TabNavigator } from './TabNavigator';
@@ -48,6 +50,8 @@ const webLinking: LinkingOptions<RootStackParamList> | undefined =
             UserSyncList: 'users/:userId/:section',
             JobDetail: 'scraper/jobs/:jobId',
             Logs: 'logs',
+            TenderScreener: 'screener',
+            ScreenerRule: 'screener/rules/:ruleId',
             Settings: 'settings',
             CustomJobEditor: 'scraper/job',
           },
@@ -97,6 +101,8 @@ export function RootNavigator() {
         <Stack.Screen name="JobDetail" component={JobDetailScreen} />
         <Stack.Screen name="OrgDetail" component={OrgDetailScreen} />
         <Stack.Screen name="Logs" component={LogsScreen} />
+        <Stack.Screen name="TenderScreener" component={TenderScreenerScreen} />
+        <Stack.Screen name="ScreenerRule" component={ScreenerRuleScreen} />
         <Stack.Screen name="Settings" component={SettingsScreen} />
         <Stack.Screen
           name="CustomJobEditor"

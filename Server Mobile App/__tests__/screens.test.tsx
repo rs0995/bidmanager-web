@@ -20,8 +20,10 @@ import { LogsScreen } from '../src/app/screens/LogsScreen';
 import { OrgDetailScreen } from '../src/app/screens/OrgDetailScreen';
 import { MoreScreen } from '../src/app/screens/MoreScreen';
 import { ScraperScreen } from '../src/app/screens/ScraperScreen';
+import { ScreenerRuleScreen } from '../src/app/screens/ScreenerRuleScreen';
 import { ServerScreen } from '../src/app/screens/ServerScreen';
 import { SettingsScreen } from '../src/app/screens/SettingsScreen';
+import { TenderScreenerScreen } from '../src/app/screens/TenderScreenerScreen';
 import { UserDetailScreen } from '../src/app/screens/UserDetailScreen';
 import { UserSyncListScreen } from '../src/app/screens/UserSyncListScreen';
 import { UsersScreen } from '../src/app/screens/UsersScreen';
@@ -48,6 +50,11 @@ const SCREENS: [string, React.ComponentType<any>, object | undefined, string][] 
   ['Settings', SettingsScreen, undefined, 'Skip tenders already in the queue'],
   ['Connect', ConnectScreen, undefined, 'Save and connect'],
   ['CustomJobEditor', CustomJobEditorScreen, { jobId: 2, websiteId: 1 }, 'Public Works Department'],
+  ['TenderScreener', TenderScreenerScreen, undefined, 'groq 12'],
+  ['More', MoreScreen, undefined, 'Tender Screener'],
+  ['ScreenerRule', ScreenerRuleScreen, { ruleId: 5 }, 'One similar work of 80% of estimated cost'],
+  ['ScreenerRule', ScreenerRuleScreen, { ruleId: 5 }, '1×80% · 2×50% · 3×40%'],
+  ['ScreenerRule', ScreenerRuleScreen, { ruleId: 5 }, 'Avg 3 yrs ≥ 30%'],
 ];
 
 // All rendered text, joined (props can hold circular objects, so no JSON.stringify).

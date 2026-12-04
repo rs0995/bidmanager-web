@@ -4,6 +4,7 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import {
   Archive,
+  Filter,
   Link2,
   ListOrdered,
   ScrollText,
@@ -49,6 +50,14 @@ export function MoreScreen() {
           chevron
           divider
           onPress={() => nav.navigate('Archive')}
+        />
+        <ListRow
+          icon={Filter}
+          title="Tender Screener"
+          subtitle="Tenders for you: switch, rulebook, training"
+          chevron
+          divider
+          onPress={() => nav.navigate('TenderScreener')}
         />
         <ListRow
           icon={ScrollText}

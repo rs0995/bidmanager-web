@@ -43,7 +43,15 @@ export function JobsScreen() {
   const { run, busy } = useAction();
   const [filter, setFilter] = useState<Filter>('all');
 
-  const list = useMemo(() => jobs.data ?? [], [jobs.data]);
+  // Latest first: not-yet-started (queued) jobs on top, then by start time.
+  // Reversing first keeps the newest on top among equal start times.
+  const list = useMemo(
+    () =>
+      [...(jobs.data ?? [])]
+        .reverse()
+        .sort((a, b) => (b.startedAt ?? Infinity) - (a.startedAt ?? Infinity)),
+    [jobs.data],
+  );
   const counts = useMemo(
     () =>
       list.reduce<Record<string, number>>(

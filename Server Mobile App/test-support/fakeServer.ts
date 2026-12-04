@@ -120,6 +120,18 @@ const routes: [RegExp, unknown][] = [
       },
     },
   ],
+  // Tender Screener (/admin/bid-agent/screener); the specific routes come first.
+  [/^\/admin\/bid-agent\/screener\/stats$/, { today: { tenders: 42, verdicts: { eligible: 7, borderline: 3, check_rules: 12 }, sources: { keywords: 30, groq: 12 } }, week: { tenders: 210, verdicts: {}, sources: {} }, heartbeat: {}, reads_this_month: 4 }],
+  [/^\/admin\/bid-agent\/screener\/rules\/5\/evidence$/, {
+    rule: { id: 5, scope: 'global', dept_key: 'cpwd', dept_name: 'CPWD', dept_pattern: 'Central Public Works Department', work_type: 'building', similar: { tiers: [{ count: 1, pct: 80 }, { count: 2, pct: 50 }, { count: 3, pct: 40 }] }, turnover: { basis: 'avg', pct: 30, years: 3 }, status: 'proposed', agree: 2, samples: 3, replaces_id: null, note: 'Learned from 3 tenders', approved_by: null, updated_at: nowS - 3600 },
+    evidence: [{ id: 1, training_id: 3, tender_db_id: 901, value_cr: 12.5, tiers: [{ count: 1, pct: 80 }], turnover: { basis: 'avg', pct: 30, years: 3 }, source_model: 'claude-opus-5-5', notes: 'criteria in NIT clause 4', criteria: [{ metric: 'similar works', requirement: 'One similar work of 80% of estimated cost' }], criteria_pages: [{ file: 'NIT.pdf', start_page: 4, end_page: 6 }] }],
+  }],
+  [/^\/admin\/bid-agent\/screener\/rules$/, { rules: [{ id: 5, scope: 'global', dept_key: 'cpwd', dept_name: 'CPWD', dept_pattern: '', work_type: 'building', similar: { tiers: [{ count: 1, pct: 80 }, { count: 2, pct: 50 }] }, turnover: { basis: 'avg', pct: 30, years: 3 }, status: 'proposed', agree: 2, samples: 3, replaces_id: null, note: '', approved_by: null, updated_at: nowS }] }],
+  [/^\/admin\/bid-agent\/screener\/builder$/, { builder: { enabled: true, reader: 'claude', monthly_cap: 100 }, reads_this_month: 4, readers: [] }],
+  [/^\/admin\/bid-agent\/screener\/training\/candidates$/, { items: [{ id: 901, tender_id: '2026_PWD_1', title: 'Road works', dept_name: 'PWD', value_cr: 12.5, work_type: 'road' }] }],
+  [/^\/admin\/bid-agent\/screener\/training$/, { items: [{ id: 3, tender_db_id: 901, dept_key: 'pwd', dept_name: 'PWD', work_type: 'road', value_cr: 12.5, notes: '', status: 'failed', error: 'No criteria found.', source_model: null, added_at: nowS - 600, read_at: null, title: 'Road works', tender_ref: '2026_PWD_1' }], work_types: [] }],
+  [/^\/admin\/bid-agent\/screener\/recent$/, { items: [{ tender_db_id: 901, value_cr: 12.5, work_type: 'road', source: 'keywords', evaluated_at: nowS - 120, verdict: 'eligible', rule_id: 5, title: 'Road works', tender_id: '2026_PWD_1', dept_name: 'PWD', tender_value: '12,50,00,000' }] }],
+  [/^\/admin\/bid-agent\/screener$/, { enabled: false, key_set: true, online: true, heartbeat: { status: 'off', at: nowS - 30, last_run: nowS - 3600, ai: { groq: 12 }, errors: [] }, builder: { enabled: true, reader: 'claude', monthly_cap: 100 }, work_types: ['building', 'road', 'bridge', 'metro', 'water_supply', 'drainage', 'electrical', 'mechanical', 'marine', 'railway', 'other'], verdicts: ['eligible', 'borderline', 'not_eligible', 'check_rules', 'check_limits', 'value_unknown'] }],
   [/^\/admin\/logs\/live/, { entries: [{ seq: 1, ts: nowS, text: 'Job queued for worker' }, { seq: 2, ts: nowS, text: 'ERROR portal timeout' }], next_seq: 2 }],
 ];
 

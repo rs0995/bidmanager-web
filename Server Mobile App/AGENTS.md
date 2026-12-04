@@ -51,6 +51,14 @@ sections, remove keep/wipe), add member and dissolve. User detail has an Access 
 toggles; org admins always have every section). Shared pieces live in `src/components/OrgPieces.tsx`.
 Joining or leaving an org signs the user out, so never exercise these actions against production
 just to test; the fake server covers them.
+Tender Screener (server 2026-12-03, API_CHANGES §10; live 2026-12-04): More → **Tender Screener** (code TSR,
+`TenderScreenerScreen`) is the desktop's TSR tab sized for a phone, with Status (on/off switch, service contact,
+today's counts, Run now / Re-screen), Rules (status chips → `ScreenerRule`: evidence, approve / reject / re-learn,
+edit, delete), Training (builder on/off, Train now, add a downloaded tender, re-read, remove) and Recent results.
+AI providers, work-type keywords, the screener key, the reader model and document uploads stay on the desktop.
+Routes are under `/admin/bid-agent/screener`; the config call returns null on 404 (older server). Labels and the
+"1x60, 2x40" tier format live in `src/lib/screener.ts`, copied from the desktop. The switch is a production
+setting, so don't flip it (or approve rules) just to test; the fake server covers these.
 Settings = the **Job queue** card only. Files and Database are intentionally not included.
 Restart is not offered: the server returns 501 for it.
 

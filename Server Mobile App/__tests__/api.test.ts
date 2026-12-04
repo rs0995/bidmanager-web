@@ -108,3 +108,28 @@ describe('organisation admin calls', () => {
     await expect(api.orgs()).resolves.toBeNull();
   });
 });
+
+test('Tender Screener: null when the server does not have it (404)', async () => {
+  fetchMock.mockImplementationOnce(async () => ({
+    ok: false,
+    status: 404,
+    statusText: 'Not Found',
+    text: async () => JSON.stringify({ detail: 'Not Found' }),
+  }));
+  expect(await createApi('https://srv.example', 'k').screener()).toBeNull();
+});
+
+test('Tender Screener: switch and rule actions hit the console routes', async () => {
+  const ok = async () => ({ ok: true, status: 200, text: async () => '{}' });
+  fetchMock.mockImplementationOnce(ok).mockImplementationOnce(ok);
+  const api = createApi('https://srv.example', 'k');
+  await api.setScreenerEnabled(true);
+  let [url, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+  expect(url).toBe('https://srv.example/admin/bid-agent/screener');
+  expect(init.method).toBe('PUT');
+  expect(JSON.parse(init.body)).toEqual({ enabled: true });
+  await api.screenerRuleAction(5, 'approve');
+  [url, init] = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+  expect(url).toBe('https://srv.example/admin/bid-agent/screener/rules/5/approve');
+  expect(init.method).toBe('POST');
+});

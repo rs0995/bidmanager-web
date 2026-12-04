@@ -13,14 +13,25 @@ import type {
   OrgSummary,
   Organization,
   Permissions,
+  RuleEvidence,
+  RuleInput,
+  RuleStatus,
   SavedJob,
   SavedJobInput,
   SavedJobScope,
+  ScreenerBuilder,
+  ScreenerConfig,
+  ScreenerRecentItem,
+  ScreenerRule,
+  ScreenerStats,
   Settings,
   SuppressedSite,
   Tender,
   UserDetail,
+  TrainingCandidate,
+  TrainingItem,
   Website,
+  WorkType,
 } from './types';
 
 // Port of apiFetch / createApi from Server UI/BidManagerControl.jsx, limited to
@@ -97,6 +108,7 @@ export async function apiFetch<T>(
 }
 
 const q = encodeURIComponent;
+const SCR = '/admin/bid-agent/screener';
 
 export function createApi(base: string, adminKey: string) {
   const get = <T>(path: string) => apiFetch<T>(base, adminKey, path);
@@ -349,6 +361,65 @@ export function createApi(base: string, adminKey: string) {
         `/admin/orgs/${id}/members/${userId}/delink`,
         { retain },
       ),
+
+    /* Tender Screener (/admin/bid-agent/screener; the desktop's TSR tab) */
+    /** null when the server doesn't have the screener yet (the route 404s). */
+    async screener(): Promise<ScreenerConfig | null> {
+      try {
+        return await get<ScreenerConfig>(SCR);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      }
+    },
+    setScreenerEnabled: (enabled: boolean) =>
+      apiFetch<ScreenerConfig>(base, adminKey, SCR, { method: 'PUT', body: { enabled } }),
+    screenerStats: () => get<ScreenerStats>(`${SCR}/stats`),
+    screenerRunNow: () => post(`${SCR}/run-now`),
+    screenerRescreen: () => post(`${SCR}/rescreen`),
+    async screenerRules(status: RuleStatus): Promise<ScreenerRule[]> {
+      return (await get<{ rules: ScreenerRule[] }>(`${SCR}/rules?status=${status}`)).rules || [];
+    },
+    screenerRuleEvidence: (id: number) =>
+      get<{ rule: ScreenerRule; evidence: RuleEvidence[] }>(`${SCR}/rules/${id}/evidence`),
+    saveScreenerRule: (id: number, rule: RuleInput) =>
+      apiFetch<ScreenerRule>(base, adminKey, `${SCR}/rules/${id}`, { method: 'PUT', body: rule }),
+    /** approve | reject | relearn. Approving retires the previous approved rule. */
+    screenerRuleAction: (id: number, action: 'approve' | 'reject' | 'relearn') =>
+      post<ScreenerRule>(`${SCR}/rules/${id}/${action}`),
+    deleteScreenerRule: (id: number) =>
+      apiFetch<{ ok: true }>(base, adminKey, `${SCR}/rules/${id}`, { method: 'DELETE' }),
+    screenerBuilder: () =>
+      get<{ builder: ScreenerBuilder; reads_this_month: number }>(`${SCR}/builder`),
+    setScreenerBuilder: (enabled: boolean) =>
+      apiFetch<{ builder: ScreenerBuilder; reads_this_month: number }>(
+        base,
+        adminKey,
+        `${SCR}/builder`,
+        { method: 'PUT', body: { enabled } },
+      ),
+    screenerTrain: () => post(`${SCR}/builder/train`),
+    async screenerTraining(): Promise<TrainingItem[]> {
+      return (await get<{ items: TrainingItem[] }>(`${SCR}/training`)).items || [];
+    },
+    async trainingCandidates(query: string): Promise<TrainingCandidate[]> {
+      return (await get<{ items: TrainingCandidate[] }>(`${SCR}/training/candidates?q=${q(query)}`))
+        .items || [];
+    },
+    addTraining: (c: TrainingCandidate, workType: WorkType, notes: string) =>
+      post(`${SCR}/training`, {
+        tender_db_id: c.id,
+        dept_name: c.dept_name,
+        work_type: workType,
+        value_cr: c.value_cr,
+        notes,
+      }),
+    rereadTraining: (id: number) => post(`${SCR}/training/${id}/reread`),
+    deleteTraining: (id: number) =>
+      apiFetch<{ ok: true }>(base, adminKey, `${SCR}/training/${id}`, { method: 'DELETE' }),
+    async screenerRecent(): Promise<ScreenerRecentItem[]> {
+      return (await get<{ items: ScreenerRecentItem[] }>(`${SCR}/recent?limit=50`)).items || [];
+    },
 
     /* Logs */
     logs: (sinceSeq: number) =>

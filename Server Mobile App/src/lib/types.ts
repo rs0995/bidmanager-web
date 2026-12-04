@@ -243,3 +243,155 @@ export type LogsPage = {
   entries: { seq: number; ts: number; text: string }[];
   next_seq: number;
 };
+
+/* ── Tender Screener (/admin/bid-agent/screener) ──────────────────────
+   Times are epoch seconds. Values are ₹ crore. */
+
+export type WorkType =
+  | 'building'
+  | 'road'
+  | 'bridge'
+  | 'metro'
+  | 'water_supply'
+  | 'drainage'
+  | 'electrical'
+  | 'mechanical'
+  | 'marine'
+  | 'railway'
+  | 'other';
+
+export type ScreenerVerdict =
+  | 'eligible'
+  | 'borderline'
+  | 'not_eligible'
+  | 'check_rules'
+  | 'check_limits'
+  | 'value_unknown';
+
+export type ScreenerHeartbeat = {
+  status?: string;
+  at?: number;
+  last_run?: number;
+  counts?: Record<string, number>;
+  ai?: Record<string, number>;
+  errors?: string[];
+  builder?: { message?: string; read?: number; proposed?: number };
+};
+
+export type ScreenerBuilder = { enabled: boolean; reader: string; monthly_cap: number };
+
+export type ScreenerConfig = {
+  enabled: boolean;
+  key_set: boolean;
+  online: boolean;
+  heartbeat: ScreenerHeartbeat;
+  builder: ScreenerBuilder;
+  work_types: WorkType[];
+  verdicts: ScreenerVerdict[];
+};
+
+export type ScreenerStatsPeriod = {
+  tenders: number;
+  verdicts: Partial<Record<ScreenerVerdict, number>>;
+  sources: Record<string, number>;
+};
+
+export type ScreenerStats = {
+  today: ScreenerStatsPeriod;
+  week: ScreenerStatsPeriod;
+  heartbeat: ScreenerHeartbeat;
+  reads_this_month: number;
+};
+
+export type RuleStatus = 'proposed' | 'changed' | 'varies' | 'approved' | 'rejected';
+
+export type SimilarTier = { count: number; pct: number };
+
+export type RuleTurnover = {
+  basis?: 'avg' | 'total' | 'fixed' | '';
+  pct?: number;
+  years?: number;
+  amount_cr?: number;
+};
+
+export type ScreenerRule = {
+  id: number;
+  scope: string;
+  dept_key: string;
+  dept_name: string | null;
+  dept_pattern: string | null;
+  work_type: WorkType;
+  similar: { tiers?: SimilarTier[] };
+  turnover: RuleTurnover;
+  status: RuleStatus;
+  agree: number;
+  samples: number;
+  replaces_id: number | null;
+  note: string | null;
+  approved_by: string | null;
+  updated_at: number | null;
+};
+
+export type RuleInput = {
+  dept_name: string;
+  dept_pattern: string;
+  work_type: WorkType;
+  similar: { tiers: SimilarTier[] };
+  turnover: RuleTurnover;
+  note?: string;
+};
+
+export type RuleEvidence = {
+  id: number;
+  training_id: number | null;
+  tender_db_id: number | null;
+  value_cr: number | null;
+  tiers: SimilarTier[];
+  turnover: RuleTurnover;
+  source_model: string | null;
+  notes: string;
+  criteria: { metric?: string; subject?: string; requirement?: string; value?: string }[];
+  criteria_pages: { file: string; start_page: number; end_page: number }[];
+};
+
+export type TrainingStatus = 'queued' | 'reading' | 'read' | 'failed';
+
+export type TrainingItem = {
+  id: number;
+  tender_db_id: number | null;
+  dept_key: string;
+  dept_name: string | null;
+  work_type: WorkType;
+  value_cr: number | null;
+  notes: string | null;
+  status: TrainingStatus | string;
+  error: string | null;
+  source_model: string | null;
+  added_at: number | null;
+  read_at: number | null;
+  title: string;
+  tender_ref: string;
+};
+
+export type TrainingCandidate = {
+  id: number;
+  tender_id: string;
+  title: string;
+  dept_name: string;
+  value_cr: number | null;
+  work_type: WorkType;
+};
+
+export type ScreenerRecentItem = {
+  tender_db_id: number;
+  value_cr: number | null;
+  work_type: WorkType | null;
+  source: string | null;
+  evaluated_at: number;
+  verdict: ScreenerVerdict | null;
+  rule_id: number | null;
+  title: string;
+  tender_id: string;
+  dept_name: string;
+  tender_value: string;
+};

@@ -21,6 +21,8 @@ export type RootStackParamList = {
   JobDetail: { jobId: number };
   OrgDetail: { orgId: number };
   Logs: undefined;
+  TenderScreener: undefined;
+  ScreenerRule: { ruleId: number };
   Settings: undefined;
   /** No jobId = create a new saved job. */
   CustomJobEditor: { jobId?: number; websiteId: number };
