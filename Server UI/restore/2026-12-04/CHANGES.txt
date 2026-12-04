@@ -7,3 +7,5 @@
   Tests: server 359 passed; bid_agent_server 48 passed, 2 skipped (LibreOffice); Tender Screener 14 passed.
 ----
 2026-12-04 14:27  DEPLOYED from the Mac mini with deploy/oci/deploy-backend.sh --with-compose (full rebuild): the incorporated Bid Agent + Tender Screener code, and the pre-bid reminder change from 2026-11-24 13:30 (it was still undeployed). VM *.py matched HEAD before the deploy. New compose service 'screener' built and running; SCREENER_KEY created on the VM through POST /admin/bid-agent/screener/key and written to deploy/oci/.env without printing it (backup .env.bak-20261204). Checked: health OK; /admin/bid-agent/screener key_set true, online true, switch OFF; prebid_push_sent table present. API_CHANGES sections 9 and 10 marked LIVE.
+----
+2026-12-04 16:04  DEPLOYED e71fa8f (pre-bid reminders + Tender Screener) again from the Mac mini on request (deploy-backend.sh, full rebuild). VM files matched the repo before; health OK; screener service up; /admin/bid-agent/screener answers 401 without a key (route live).
