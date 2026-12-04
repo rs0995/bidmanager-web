@@ -7,6 +7,7 @@ import { adoptServerPrepDoc, serverPrepRel } from '../lib/sharedProjects';
 import { syncNow } from '../lib/sync';
 import { demoReply, demoSuggestions, demoTraining } from '../fixtures/bidAgent';
 import { getTender } from '../fixtures/tenders';
+import { demoScreener, liveScreener, ScreenerSource } from './screener';
 
 // The Bid Agent chat for a tender. Live: messages come from the server (polled only
 // while the agent works); answers that saved files or changed the checklist trigger a
@@ -51,7 +52,7 @@ export type AgentTraining = {
   deleteReference: (fileId: number) => Promise<void>;
 };
 
-type Source = {
+type Source = ScreenerSource & {
   useChat: (tenderId: string) => AgentChat;
   usePrep: (tenderId: string) => AgentPrep;
   /** Tenders the account chatted about, newest first. */
@@ -162,6 +163,7 @@ function useDemoTraining(): AgentTraining {
 }
 
 const demoSource: Source = {
+  ...demoScreener,
   useChat: useDemoChat,
   usePrep: () => ({ files: [], open: async (_projectId, f) => `“${f.name}” opens on the phone.`, remove: async () => {} }),
   useRecent: () => ({ items: useSyncExternalStore(subscribeDemo, demoRecent), loading: false }),
@@ -328,6 +330,7 @@ function useLiveBusy(): boolean {
 }
 
 const liveSource: Source = {
+  ...liveScreener,
   useChat: useLiveChat,
   usePrep: useLivePrep,
   useRecent: useLiveRecent,

@@ -28,6 +28,10 @@ export type RootStackParamList = {
   BidAgentHub: undefined;
   /** The agent's instructions, learned notes, reference documents and templates. */
   BidAgentSettings: undefined;
+  /** Tenders the Tender Screener picked for this user (dashboard card). */
+  ForYou: undefined;
+  /** Its settings: my interests, our limits, the rulebook. */
+  ScreenerSettings: undefined;
   TenderDetail: { id: string };
   /** The same detail screen, opened from Projects. */
   ProjectDetail: { id: string };

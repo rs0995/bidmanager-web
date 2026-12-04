@@ -7,6 +7,8 @@ import { AlertsScreen } from '../screens/AlertsScreen';
 import { ArchiveScreen } from '../screens/ArchiveScreen';
 import { BidAgentHubScreen } from '../screens/BidAgentHubScreen';
 import { BidAgentSettingsScreen } from '../screens/BidAgentSettingsScreen';
+import { ForYouScreen } from '../screens/ForYouScreen';
+import { ScreenerSettingsScreen } from '../screens/ScreenerSettingsScreen';
 import { BidAgentChatScreen } from '../screens/BidAgentChatScreen';
 import { CaptchaScreen } from '../screens/CaptchaScreen';
 import { DetailScreen } from '../screens/DetailScreen';
@@ -38,6 +40,8 @@ const ArchivedProjects = gated('projects', ArchivedProjectsScreen);
 const PortalSearch = gated('portal_search', PortalSearchScreen);
 const BidAgentHub = gated('projects', BidAgentHubScreen);
 const BidAgentSettings = gated('projects', BidAgentSettingsScreen);
+const ForYou = gated('active', ForYouScreen);
+const ScreenerSettings = gated('active', ScreenerSettingsScreen);
 
 export function RootNavigator() {
   const t = useTheme();
@@ -74,7 +78,15 @@ export function RootNavigator() {
               component={BidAgentHub}
               options={{ presentation: 'modal' }}
             />
-            <Stack.Screen name="BidAgentSettings" component={BidAgentSettings} />
+            <Stack.Screen
+              name="BidAgentSettings"
+              component={BidAgentSettings}
+            />
+            <Stack.Screen name="ForYou" component={ForYou} />
+            <Stack.Screen
+              name="ScreenerSettings"
+              component={ScreenerSettings}
+            />
             <Stack.Screen
               name="BidAgentChat"
               component={BidAgentChatScreen}

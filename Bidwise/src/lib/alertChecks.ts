@@ -1,6 +1,7 @@
 import { api, ServerTender } from './api';
 import { addAlert, upsertOrgAlert } from './alerts';
 import { getRaw, readJSON, setRaw, writeJSON } from './kv';
+import { screenerApi } from './screener';
 import {
   getBookmarks,
   getSettings,
@@ -18,8 +19,15 @@ import { queryClient } from './queryClient';
 
 const SNAPSHOT_KEY = 'bw.tenderSnapshot';
 const CHANGES_KEY = 'bw.lastChangesAt';
+// Tender Screener: newest result time already announced ("For you" alerts).
+const SCREENER_KEY = 'bw.screenerSeenAt';
 const FIRED_KEY = 'bw.remindersFired';
-export const ALERT_CHECK_KEYS = [SNAPSHOT_KEY, CHANGES_KEY, FIRED_KEY];
+export const ALERT_CHECK_KEYS = [
+  SNAPSHOT_KEY,
+  CHANGES_KEY,
+  FIRED_KEY,
+  SCREENER_KEY,
+];
 
 const PREP_WITHIN_DAYS = 3;
 
@@ -139,6 +147,30 @@ async function checkServerChanges(): Promise<number> {
     }
   }
   if (res.now) setRaw(CHANGES_KEY, String(res.now));
+  return count;
+}
+
+/** "For you": tenders the server's Tender Screener newly picked (eligible or borderline). */
+async function checkScreener(): Promise<number> {
+  const since = Number(getRaw(SCREENER_KEY)) || 0;
+  const res = await screenerApi
+    .results('eligible,borderline', since)
+    .catch(() => null);
+  if (!res?.enabled) return 0;
+  let count = 0;
+  if (since > 0) {
+    for (const it of res.items.slice(0, 10)) {
+      count += 1;
+      addAlert({
+        kind: 'foryou',
+        message: `“${it.title || it.tender_id}” — ${
+          it.verdict === 'eligible' ? 'you qualify' : 'borderline'
+        }${it.value_cr != null ? ` (₹${it.value_cr} Cr)` : ''}.`,
+        tenderId: String(it.id),
+      });
+    }
+  }
+  if (res.now) setRaw(SCREENER_KEY, String(res.now));
   return count;
 }
 
@@ -274,6 +306,7 @@ export function checkForAlerts(): Promise<number> {
     }
     let count = await checkSnapshot(tenders);
     count += await checkServerChanges();
+    count += await checkScreener();
     count += checkReminders(tenders);
     return count;
   })().finally(() => {

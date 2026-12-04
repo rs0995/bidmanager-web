@@ -69,6 +69,7 @@ const ok = (body: unknown) =>
   Promise.resolve({ ok: true, status: 200, json: async () => body });
 let server: Record<number, ServerTender> = {};
 let changes: unknown = { now: 100, tenders: [], new_by_org: {} };
+let screened: unknown = { enabled: false, items: [] };
 
 beforeEach(() => {
   __resetKV();
@@ -78,10 +79,12 @@ beforeEach(() => {
   rehydrateDocuments();
   server = {};
   changes = { now: 100, tenders: [], new_by_org: {} };
+  screened = { enabled: false, items: [] };
   fetchMock.mockReset();
   fetchMock.mockImplementation((url: string) => {
     const path = url.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
     if (path === '/client/changes') return ok(changes);
+    if (path === '/client/screener/results') return ok(screened);
     const m = /^\/client\/tenders\/(\d+)$/.exec(path);
     if (m) return ok(server[Number(m[1])]);
     if (path.endsWith('/request-download')) return ok({ job_id: 'j' });
@@ -163,7 +166,45 @@ describe('checks', () => {
     expect(a.find(x => x.tenderId === '8')?.message).toBe(
       '“Road” was added under PWD.',
     );
-    expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('since=100');
+    const changeCalls = fetchMock.mock.calls
+      .map(c => String(c[0]))
+      .filter(u => u.includes('/client/changes'));
+    expect(changeCalls.at(-1)).toContain('since=100');
+  });
+
+  it('announces tenders the Tender Screener picked (after the first cursor)', async () => {
+    const item = {
+      id: 41,
+      tender_db_id: 41,
+      tender_id: 'T-41',
+      title: 'Metro station works',
+      verdict: 'eligible',
+      value_cr: 120,
+      reasons: [],
+    };
+    screened = { enabled: true, items: [item], now: 500 };
+    expect(await checkForAlerts()).toBe(0); // first check only sets the cursor
+    screened = {
+      enabled: true,
+      items: [
+        {
+          ...item,
+          id: 42,
+          tender_db_id: 42,
+          title: 'Flyover',
+          verdict: 'borderline',
+        },
+      ],
+      now: 600,
+    };
+    expect(await checkForAlerts()).toBe(1);
+    const a = getAlerts().find(x => x.kind === 'foryou');
+    expect(a?.message).toBe('“Flyover” — borderline (₹120 Cr).');
+    expect(a?.tenderId).toBe('42');
+    const calls = fetchMock.mock.calls
+      .map(c => String(c[0]))
+      .filter(u => u.includes('/client/screener/results'));
+    expect(calls.at(-1)).toContain('since=500');
   });
 
   it('fires a closing reminder once per threshold', async () => {

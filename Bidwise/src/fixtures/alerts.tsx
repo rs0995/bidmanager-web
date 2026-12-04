@@ -17,7 +17,9 @@ export type AlertKind =
   | 'prep'
   /** A project someone else added (another device or organisation member). */
   | 'project'
-  | 'download';
+  | 'download'
+  /** A tender the Tender Screener picked for this user ("Tenders for you"). */
+  | 'foryou';
 
 export type AlertItem = {
   id: string;
