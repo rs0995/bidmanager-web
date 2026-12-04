@@ -309,6 +309,33 @@ Older one-shot routes (still served): `POST/GET /client/tenders/{id}/bid-pack`, 
 
 ---
 
+### One AI model list (READY 2026-12-04, not deployed yet)
+The Bid Agent no longer has its own model setting: it runs on the **Tender Screener provider list**
+(`GET/PUT /admin/bid-agent/screener` → `providers`), the same rows the screener uses, tried in order.
+- Candidates are the enabled rows that have a key (native rows also take the container env key; `http://`
+  rows such as Ollama need none). Rows named `anthropic` / `gemini` / `openai` run on the native paths
+  (PDF pages, tool chat, Claude Files API grounding); any other row (`groq`, `openrouter`, `ollama`,
+  `custom-<slug>` …) runs OpenAI-compatible: text pages only (PDF parts skip it), tool chat at
+  `<base_url>/chat/completions`.
+- The row's `model` is used for everything (chat and documents). Optional per-row `doc_model` (ProviderIn,
+  default `""`) is used for document reading instead.
+- Fallback: document reads and chat turns move to the next row on any error; the row that answered is tried
+  first for the rest of that run. All rows failing gives "No AI model in the list answered: <row>: <error>; …".
+- New default rows: `anthropic` ("Claude (Anthropic)", `https://api.anthropic.com/v1`, `claude-sonnet-5-5`) and
+  `openai` ("ChatGPT (OpenAI)", `https://api.openai.com/v1`, `gpt-5-mini`), before groq / gemini / openrouter / ollama
+  (saved rows keep their saved order first).
+- One-time migration at server start (setting `ai_list_migrated`): `bid_agent_api_key` → `anthropic`,
+  `bid_agent_gemini_api_key` → `gemini`, `bid_agent_openai_api_key` → `openai` (only into rows without a key),
+  then the row of the agent's current `bid_agent_provider` is switched on if it has a key.
+- `GET /admin/bid-agent/config` adds `ai_source: "list"` and `ai_first: {name, label, model} | null` (the first
+  row the agent would use). Hide the old "Agent model" card when `ai_source == "list"`. The old fields and
+  `POST /models` stay for older consoles; a key saved through the old `PUT /config` is also written into that
+  provider's row and switches the row on.
+- `GET /client/bid-agent/status`: `provider` / `model` now name `ai_first` (`""` when no row is usable);
+  `ai_enabled` = any row usable.
+- `POST /admin/bid-agent/screener/test-provider` tests `anthropic` / `gemini` / `openai` rows on the native path
+  the agent uses (the row's key, or the env key); other rows as before.
+
 ## 6. Tender document downloads: CAPTCHA and file checks (READY since 2026-11-24)
 
 No route or response shape changes. What changes is when a download job fails:
@@ -452,3 +479,12 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
   `--with-compose`).
 - Set `SCREENER_KEY` in `.env`.
 - The service runs on the Python standard library only.
+
+### One AI model list (READY 2026-12-04, not deployed yet)
+- The provider list here is now **the** AI list for the Bid Agent as well (see section 5, "One AI model list").
+  `/client/screener-service/config` still sends the enabled rows unchanged; the screener service needs no change.
+- Rows accept an optional `doc_model` (Bid Agent document reading only).
+- Rulebook reader: `builder.reader` defaults to `"list"` (the AI list, in order, with fallback). `""` and the
+  old `"claude"` mean the same; a row name still pins that one row. `GET /builder` → `readers` starts with
+  `{name: "list", label: "AI model list (in order)"}`. Training items read via the list record
+  `source_model` as `<row>:<model>` of the row that answered.

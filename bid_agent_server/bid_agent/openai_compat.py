@@ -1,7 +1,8 @@
 """OpenAI-compatible chat providers (Groq, Google Gemini, OpenRouter, Ollama …).
 
-Used by the Tender Screener: the rulebook builder's "reader model" when it isn't
-Claude, and the console's provider test. ``CompatLLM`` offers the same
+The rows of the one AI model list (ai_list.py) that aren't anthropic / gemini /
+openai run here, for the Bid Agent and the Tender Screener, plus the console's
+provider test. ``CompatLLM`` offers the same
 ``json_call`` interface as ``llm.LLM`` so the Bid Agent's criteria reader can run
 on any of these providers (text pages only: ``supports_pdf = False``).
 
@@ -20,6 +21,10 @@ from typing import Any, Callable
 
 # Pre-filled in the console; the operator can change models and URLs.
 DEFAULT_PROVIDERS = [
+    {"name": "anthropic", "label": "Claude (Anthropic)", "base_url": "https://api.anthropic.com/v1",
+     "model": "claude-sonnet-5-5", "enabled": False},
+    {"name": "openai", "label": "ChatGPT (OpenAI)", "base_url": "https://api.openai.com/v1",
+     "model": "gpt-5-mini", "enabled": False},
     {"name": "groq", "label": "Groq (free tier)", "base_url": "https://api.groq.com/openai/v1",
      "model": "openai/gpt-oss-120b", "enabled": False},
     {"name": "gemini", "label": "Google Gemini (free tier)",
@@ -120,6 +125,41 @@ class CompatLLM:
                 last = e
                 continue
         raise RuntimeError(f"{self.model}: no usable answer ({last})")
+
+
+    def chat_session(self, system: str, tools: list[dict], grounding: list | None, messages: list[dict],
+                     usage: dict | None = None):
+        """A tool-calling chat over this provider's /chat/completions (the Bid Agent chat).
+        PDF pages can't be sent here: only text grounding is kept."""
+        text_only = []
+        for b in grounding or []:
+            src = b.get("source") or {}
+            if b.get("type") == "text":
+                text_only.append(b)
+            elif b.get("type") == "document" and src.get("type") == "text":
+                text_only.append({"type": "text", "text": f"===== {b.get('title') or 'Document'} =====\n"
+                                                          f"{src.get('data', '')}"})
+        return CompatChat(self.provider, system, tools, text_only or None, messages, usage=usage)
+
+
+def _compat_chat_class():
+    from . import providers
+
+    class _CompatChat(providers.OpenAIChat):
+        """providers.OpenAIChat pointed at any OpenAI-compatible base URL (key optional)."""
+
+        def __init__(self, provider: dict, system, tools, grounding, messages, usage=None):
+            super().__init__(provider.get("api_key") or "", provider["model"], system, tools, grounding, messages,
+                             usage=usage)
+            self.url = provider["base_url"].rstrip("/") + "/chat/completions"
+            if not provider.get("api_key"):
+                self.headers.pop("Authorization", None)
+
+    return _CompatChat
+
+
+def CompatChat(provider: dict, system, tools, grounding, messages, usage=None):
+    return _compat_chat_class()(provider, system, tools, grounding, messages, usage=usage)
 
 
 class NotedLLM:

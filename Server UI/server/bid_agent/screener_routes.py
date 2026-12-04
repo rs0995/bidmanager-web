@@ -31,7 +31,8 @@ from fastapi import Depends, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from . import agent
-from .openai_compat import DEFAULT_PROVIDERS, CompatLLM, NotedLLM, ProviderError, chat
+from . import ai_list
+from .openai_compat import CompatLLM, NotedLLM, ProviderError, chat
 from .screener_store import VERDICTS, WORK_TYPES, ScreenerStore
 from .store import employer_from_org_chain, org_key_for
 
@@ -45,7 +46,7 @@ S_KEY_HASH = "screener_key_hash"
 S_HEARTBEAT = "screener_heartbeat"
 
 DEFAULT_OPTIONS = {"batch_size": 50, "rpm": 20, "borderline_pct": 10}
-DEFAULT_BUILDER = {"enabled": False, "reader": "", "monthly_cap": 100}
+DEFAULT_BUILDER = {"enabled": False, "reader": "list", "monthly_cap": 100}
 DEFAULT_KEYWORDS = {
     "bridge": ["bridge", "flyover", "fly over", "rob", "rub", "road over bridge", "road under bridge", "viaduct",
                "foot over bridge", "fob", "culvert", "elevated road", "interchange"],
@@ -70,6 +71,7 @@ class ProviderIn(BaseModel):
     label: str = ""
     base_url: str = Field(min_length=1, max_length=300)
     model: str = Field(min_length=1, max_length=200)
+    doc_model: str = Field(default="", max_length=200)  # optional: the Bid Agent reads documents with it
     enabled: bool = False
     api_key: Optional[str] = None  # None = keep the stored key, "" = remove it
 
@@ -189,10 +191,9 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         core.ScraperBackend.set_setting(key, value if isinstance(value, str) else json.dumps(value))
 
     def providers(with_keys: bool) -> list[dict]:
-        saved = [dict(p) for p in _json_setting(setting, S_PROVIDERS, []) if isinstance(p, dict) and p.get("name")]
-        names = {p["name"] for p in saved}
-        # Saved order first (it is the fallback order), then defaults not yet configured.
-        out = saved + [dict(d) for d in DEFAULT_PROVIDERS if d["name"] not in names]
+        # The one AI model list (Bid Agent + Screener): saved order first (the fallback order),
+        # then defaults not yet configured.
+        out = ai_list.load_rows(setting)
         for p in out:
             key = p.get("api_key", "")
             if not with_keys:
@@ -338,14 +339,12 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     def reader_llm(log):
         b = builder()
         reader = (b.get("reader") or "").strip()
-        if not reader:
-            raise HTTPException(409, detail={"reason": "no_reader", "message": "Choose a rulebook reader model first."})
-        if reader == "claude":
+        if reader in ("", "list", "claude"):  # the AI model list, in order ("claude": older consoles)
             llm = make_llm(log)
             if not llm.available:
                 raise HTTPException(409, detail={"reason": "no_reader",
-                                                 "message": "Claude is chosen but no Anthropic key is set."})
-            return llm, llm.model
+                                                 "message": "No AI model is set up: add one with its key in the AI model list."})
+            return llm, "list"
         p = provider_by_name(reader)
         if not p:
             raise HTTPException(409, detail={"reason": "no_reader", "message": f"Unknown reader '{reader}'."})
@@ -398,7 +397,8 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
             ok = crit.get("source") == "ai" and result["criteria"]
             return st.update_training(item_id, status="read" if ok else "failed", value_cr=value, result=result,
                                       error="" if ok else (crit.get("ai_error") or "No criteria found."),
-                                      source_model=model_name, read_at=time.time()) or {}
+                                      source_model=(getattr(llm, "used_name", "") or model_name)
+                                      if model_name == "list" else model_name, read_at=time.time()) or {}
         except HTTPException:
             st.update_training(item_id, status="queued")
             raise
@@ -564,8 +564,19 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
             raise HTTPException(404, "Unknown provider.")
         sample = (body or {}).get("title") or "Construction of RCC road over bridge at km 12/400 including approaches"
         t0 = time.time()
+        if p["name"] in ai_list.NATIVE:  # tested on the native path the Bid Agent uses
+            try:
+                if not ai_list.row_key(p):
+                    raise RuntimeError("No API key for this row.")
+                ans = ai_list.candidate(dict(p, doc_model=""), lambda _m: None).json_call(
+                    "Classify the tender's work type.", sample,
+                    {"type": "object", "properties": {"work_type": {"type": "string", "enum": WORK_TYPES}},
+                     "required": ["work_type"], "additionalProperties": False}, effort="low", max_tokens=400)
+                return {"ok": True, "answer": json.dumps(ans)[:500], "ms": int((time.time() - t0) * 1000)}
+            except Exception as e:
+                return {"ok": False, "error": f"{p['name']}: {str(e)[:480]}", "ms": int((time.time() - t0) * 1000)}
         try:
-            text = chat(p, [{"role": "system", "content": "Classify the tender's work type. Answer JSON "
+            text = chat(p,[{"role": "system", "content": "Classify the tender's work type. Answer JSON "
                                                           '{"work_type": one of ' + json.dumps(WORK_TYPES) + "}."},
                             {"role": "user", "content": sample}], max_tokens=200, timeout=45)
             return {"ok": True, "answer": text[:500], "ms": int((time.time() - t0) * 1000)}
@@ -669,7 +680,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     @admin.get(base + "/builder")
     def admin_builder() -> dict:
         return {"builder": builder(), "reads_this_month": st.reads_since(month_start()),
-                "readers": [{"name": "claude", "label": "Claude (Bid Agent key)"}] +
+                "readers": [{"name": "list", "label": "AI model list (in order)"}] +
                            [{"name": p["name"], "label": p.get("label") or p["name"]} for p in providers(False)]}
 
     @admin.put(base + "/builder")

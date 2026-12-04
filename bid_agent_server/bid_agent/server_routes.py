@@ -16,6 +16,7 @@ profile and one bid pack per tender.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -28,7 +29,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import agent, chat, company, providers
+from . import agent, ai_list, chat, company, providers
 from .docreader import load_document
 from .llm import DEFAULT_MODEL, LLM
 from .roles import ROLES
@@ -146,9 +147,20 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
             m = os.getenv("BID_AGENT_MODEL", "").strip()
         return m or providers.DEFAULT_MODELS[p][0]
 
-    def make_llm(log: Callable[[str], None]) -> LLM:
-        p = provider()
-        return LLM(api_key=provider_key(p)[0], model=doc_model(p), log=log, provider=p)
+    def put_setting(key: str, value: Any) -> None:
+        core.ScraperBackend.set_setting(key, value if isinstance(value, str) else json.dumps(value))
+
+    try:  # one AI list: copy the agent's saved keys into the list rows (once)
+        ai_list.migrate(setting, put_setting, provider())
+    except Exception as e:  # never block server start-up
+        print(f"[bid-agent] AI list migration failed: {e}")
+
+    def make_llm(log: Callable[[str], None]) -> "ai_list.ListLLM":
+        """The AI model list (screener rows, in order) with fallback down the list."""
+        return ai_list.ListLLM(ai_list.load_rows(setting), log)
+
+    def ai_first() -> Optional[dict]:
+        return ai_list.first(ai_list.load_rows(setting))
 
     def account(user_id: int) -> dict:
         with client_api._get_db() as conn:
@@ -268,8 +280,8 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
         acc = account(user_id)
         return {
             "ai_enabled": make_llm(lambda m: None).available,
-            "provider": provider(),
-            "model": doc_model(provider()),
+            "provider": (ai_first() or {}).get("name", ""),
+            "model": (ai_first() or {}).get("model", ""),
             "owner": "organisation" if acc.get("org_id") is not None else "individual",
             "can_edit_profile": acc.get("org_id") is None or acc.get("role") == "admin",
             "roles": [{"role": k, "label": v["label"]} for k, v in ROLES.items()],
@@ -427,7 +439,7 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                         (res.get("criteria") or {}).get("source") != "ai" and make_llm(lambda m: None).available:
                     named = [c for c in res.get("criteria_pages", []) if c.get("by") == "user"]
                     if named:
-                        progress("Reading the qualification criteria with Claude…")
+                        progress("Reading the qualification criteria with AI…")
                         c0 = named[0]
                         _name, crit = pages.criteria(c0.get("file", ""), int(c0["start_page"]), int(c0["end_page"]))
                         if crit.get("source") == "ai":
@@ -485,21 +497,31 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                              pages=pages, save_result=save_result, remember=remember)
             history = store.get_chat(owner, tid)["messages"][:-1]
             llm = make_llm(lambda m: None)
-            extra, grounding = "", None
-            if llm.available:
+            if not llm.available:
+                reply = chat.run_turn(turn, history, text, None, effort="low", on_partial=partial)
+            else:
                 result = get_result()
                 extra = training_text(owner, (result.get("tender") or {}).get("employer") or "")
-                grounding = grounding_for(tender, result, pages, llm, progress)
-            try:
-                reply = chat.run_turn(turn, history, text, llm, model=chat_model(), effort="low",
-                                      system_extra=extra, grounding=grounding, on_partial=partial)
-            except Exception as e:
-                if grounding and "file" in str(e).lower():
-                    store.put_doc_cache(agent.grounding_key(tid, turn.result), "grounding", None)
-                    reply = chat.run_turn(turn, history, text, llm, model=chat_model(), effort="low",
-                                          system_extra=extra, grounding=None, on_partial=partial)
-                else:
-                    raise
+                reply, errors = None, []
+                for cand in llm.candidates:  # the AI list, in order: fall back on errors
+                    grounding = grounding_for(tender, result, pages, cand, progress)
+                    try:
+                        try:
+                            reply = chat.run_turn(turn, history, text, cand, model=cand.chat_model, effort="low",
+                                                  system_extra=extra, grounding=grounding, on_partial=partial)
+                        except Exception as e:
+                            if not (grounding and "file" in str(e).lower()):
+                                raise
+                            store.put_doc_cache(agent.grounding_key(tid, turn.result), "grounding", None)
+                            reply = chat.run_turn(turn, history, text, cand, model=cand.chat_model, effort="low",
+                                                  system_extra=extra, grounding=None, on_partial=partial)
+                        break
+                    except Exception as e:
+                        errors.append(f"{cand.row_label}: {str(e)[:200]}")
+                        store.set_chat_partial(owner, tid, "")
+                        progress("Trying the next AI model…")
+                if reply is None:
+                    raise RuntimeError("no AI model in the list answered (" + "; ".join(errors) + ")")
             msg = {"role": "assistant", "text": reply, "cards": turn.cards}
         except Exception as e:
             msg = {"role": "assistant", "text": f"Sorry, that didn’t work: {e}", "cards": [], "error": True}
@@ -518,7 +540,7 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
         Gemini / ChatGPT: sent inline each turn (the cached Claude file ids don't work there)."""
         if not result.get("criteria_pages"):
             return None
-        claude = llm.provider == "anthropic"
+        claude = getattr(llm, "provider", "") == "anthropic"
         key = agent.grounding_key(int(tender["id"]), result)
         cached = store.get_doc_cache(key) if claude else None
         if cached:
@@ -753,7 +775,10 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                 "keys": {q: key_info(q) for q in providers.PROVIDERS},
                 "api_key_set": active["set"], "api_key_hint": active["hint"], "api_key_source": active["source"],
                 "model": doc_model(p), "default_model": providers.DEFAULT_MODELS[p][0],
-                "chat_model": chat_model(p), "default_chat_model": providers.DEFAULT_MODELS[p][1]}
+                "chat_model": chat_model(p), "default_chat_model": providers.DEFAULT_MODELS[p][1],
+                # One AI list (the screener's provider rows) drives the agent; the fields above
+                # are kept for older consoles only.
+                "ai_source": "list", "ai_first": ai_first()}
 
     def checked_provider(value: Optional[str]) -> str:
         p = (value or "").strip().lower()
@@ -774,6 +799,14 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                 core.ScraperBackend.set_setting(PROVIDER_SETTING, p)
         if body.api_key is not None:
             core.ScraperBackend.set_setting(_key_setting(p), body.api_key.strip())
+            # Older consoles save keys here: keep the AI list's row in step.
+            rows = ai_list.load_rows(setting)
+            for r in rows:
+                if r.get("name") == p:
+                    r["api_key"] = body.api_key.strip()
+                    if r["api_key"]:
+                        r["enabled"] = True
+            ai_list.save_rows(put_setting, rows)
         if body.model is not None:
             core.ScraperBackend.set_setting(_model_setting(p), body.model.strip())
         if body.chat_model is not None:

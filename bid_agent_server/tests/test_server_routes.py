@@ -147,7 +147,11 @@ class BidPackRouteTests(unittest.TestCase):
             self.assertEqual(cfg["model"], providers.DEFAULT_MODELS["gemini"][0])  # "" = provider default
             self.assertEqual(cfg["chat_model"], "gemini-2.5-flash-lite")
             st = self.client.get("/client/bid-agent/status", headers=self.h).json()
-            self.assertEqual((st["provider"], st["ai_enabled"]), ("gemini", True))
+            # The agent runs on the one AI list: keys saved here land in its rows (switched on),
+            # and the status names the first usable row (anthropic comes first in the defaults).
+            self.assertEqual((st["provider"], st["ai_enabled"]), ("anthropic", True))
+            self.assertEqual(cfg["ai_source"], "list")
+            self.assertEqual(cfg["ai_first"]["name"], "anthropic")
 
             # Removing another provider's key doesn't switch the active provider.
             cfg = self.client.put("/admin/bid-agent/config", headers=ah, json={"provider": "anthropic", "api_key": ""}).json()

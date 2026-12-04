@@ -36,3 +36,10 @@ Files backed up (2026-12-04 copy) and change:
 Server side sent to OCI Server Manager (Mac): agent runs on the list (native paths for anthropic/gemini/openai rows), agent keys migrated into rows, rulebook reader on the list, config ai_source/ai_first.
 Status: console done, vite build OK; not checked in a running console.
 
+2026-12-04 19:24  OCI Server Manager (Mac): one AI model list for the Bid Agent + Tender Screener (request from Desktop Server App)
+  new server/bid_agent/ai_list.py (ListLLM with fallback, migration of bid_agent_* keys into the screener rows)
+  server/bid_agent/openai_compat.py: default rows anthropic (claude-sonnet-5-5) + openai (gpt-5-mini); CompatLLM.chat_session
+  server/bid_agent/server_routes.py: make_llm = the list; chat falls back row by row; /config adds ai_source + ai_first; old key saves synced into rows
+  server/bid_agent/screener_routes.py: rows via ai_list; ProviderIn.doc_model; reader "list" default; native test-provider
+  server/bid_agent/chat.py: compat rows use llm.chat_session
+  server/API_CHANGES.md: sections 5 and 10 "One AI model list". Copied to bid_agent_server/bid_agent. Not deployed.

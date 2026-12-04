@@ -736,8 +736,11 @@ def _run_turn_other(turn: Turn, history: list[dict], message: str, llm, *, model
     convo.append({"role": "user", "content": message})
     system = SYSTEM + (f"\n{system_extra.strip()}\n" if system_extra.strip() else "") + \
         f"\nTender: {tender.get('tender_id')} - {tender.get('title')} ({str(tender.get('org_chain', '')).split('||')[0]})."
-    session = providers.chat_session(llm.provider, llm.api_key, model or llm.model, system, TOOLS,
-                                     grounding, convo, usage=llm.usage)
+    if hasattr(llm, "chat_session"):  # any OpenAI-compatible row of the AI list
+        session = llm.chat_session(system, TOOLS, grounding, convo, usage=llm.usage)
+    else:
+        session = providers.chat_session(llm.provider, llm.api_key, model or llm.model, system, TOOLS,
+                                         grounding, convo, usage=llm.usage)
 
     def partial(text: str) -> None:
         if on_partial and text.strip():
