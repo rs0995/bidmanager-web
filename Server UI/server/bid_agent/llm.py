@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import os
+import threading
 from typing import Any, Callable
 
 from . import providers
@@ -40,6 +41,7 @@ class LLM:
         self.log = log or (lambda _m: None)
         self._client = None
         self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+        self._lock = threading.Lock()  # tender parts are read in parallel threads
 
     @property
     def label(self) -> str:
@@ -65,6 +67,16 @@ class LLM:
             self._client = anthropic.Anthropic(api_key=self.api_key or None, max_retries=3)
         return self._client
 
+    def count(self, msg=None) -> None:
+        """Adds one call (and its tokens) to ``usage``; safe from several threads."""
+        with self._lock:
+            self.usage["calls"] += 1
+            try:
+                self.usage["input_tokens"] += int(msg.usage.input_tokens or 0)
+                self.usage["output_tokens"] += int(msg.usage.output_tokens or 0)
+            except Exception:
+                pass
+
     def json_call(
         self,
         system: str,
@@ -78,9 +90,13 @@ class LLM:
         if self.provider != "anthropic":
             if not self.available:
                 raise LLMUnavailable(f"No {self.label} API key configured. Add it in Settings -> Bid Agent.")
+            used: dict = {}
             data = providers.json_call(self.provider, self.api_key, self.model, system, content, schema,
-                                       max_tokens, self.usage)
-            self.usage["calls"] += 1
+                                       max_tokens, used)
+            with self._lock:
+                self.usage["calls"] += 1
+                for k in ("input_tokens", "output_tokens"):
+                    self.usage[k] += int(used.get(k) or 0)
             return data
         client = self._get_client()
         if isinstance(content, str):
@@ -95,12 +111,7 @@ class LLM:
             output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
         ) as stream:
             msg = stream.get_final_message()
-        self.usage["calls"] += 1
-        try:
-            self.usage["input_tokens"] += int(msg.usage.input_tokens or 0)
-            self.usage["output_tokens"] += int(msg.usage.output_tokens or 0)
-        except Exception:
-            pass
+        self.count(msg)
         if msg.stop_reason == "refusal":
             raise RuntimeError("Claude declined to process this document section.")
         if msg.stop_reason == "max_tokens":

@@ -4,7 +4,9 @@
 #
 #   - copies Server UI/server/* to ~/bidmanager on the VM (tar over ssh)
 #   - optionally copies deploy/oci/compose.yaml   (--with-compose)
-#   - rebuilds + restarts the `backend` compose service (skip build: --no-build)
+#   - copies Tender Screener/ (the screener service) to the VM
+#   - rebuilds + restarts the `backend` compose service (skip build: --no-build), and the
+#     `screener` service when the VM's compose.yaml has it
 #   - waits for the public /health endpoint, then prints `compose ps` + recent logs
 #
 # Never touches the VM's .env or drive-sa.json. Run from anywhere in the repo.
@@ -58,6 +60,13 @@ tar -cf - ${tar_mac[@]+"${tar_mac[@]}"} --exclude=__pycache__ --exclude='*.pyc' 
   --exclude=.DS_Store --exclude='._*' -C "Server UI/server" . \
   | ssh "$REMOTE" "mkdir -p \"$REMOTE_DIR/Server UI/server\" && cd \"$REMOTE_DIR/Server UI/server\" && tar -xf -"
 
+if [ -d "Tender Screener" ]; then
+  echo "==> copying Tender Screener -> VM"
+  tar -cf - ${tar_mac[@]+"${tar_mac[@]}"} --exclude=__pycache__ --exclude='*.pyc' --exclude=tests --exclude=state \
+    --exclude=.DS_Store --exclude='._*' -C "Tender Screener" . \
+    | ssh "$REMOTE" "mkdir -p \"$REMOTE_DIR/Tender Screener\" && cd \"$REMOTE_DIR/Tender Screener\" && tar -xf -"
+fi
+
 if [ "$with_compose" -eq 1 ]; then
   echo "==> copying deploy/oci/compose.yaml -> VM"
   tar -cf - ${tar_mac[@]+"${tar_mac[@]}"} -C deploy/oci compose.yaml \
@@ -68,6 +77,8 @@ build_flag=""
 [ "$do_build" -eq 1 ] && build_flag="--build"
 echo "==> docker compose up -d $build_flag backend"
 ssh "$REMOTE" "cd \"$REMOTE_DIR/deploy/oci\" && docker compose up -d $build_flag backend"
+# The Tender Screener container, once the VM's compose.yaml has it (first time: --with-compose).
+ssh "$REMOTE" "cd \"$REMOTE_DIR/deploy/oci\" && if docker compose config --services | grep -qx screener; then docker compose up -d $build_flag screener; fi" || true
 
 echo "==> waiting for $health_url"
 ok=0

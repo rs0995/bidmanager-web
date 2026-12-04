@@ -3636,6 +3636,445 @@ function BidAgentConsoleChat({ base, adminKey, toast }) {
   );
 }
 
+/* Tender Screener ("Tenders for you"): a separate service next to the backend that
+   picks tenders per user. This tab switches it on/off, sets its free AI providers,
+   and builds the rulebook from training tenders the operator chooses. */
+const WT_LABEL = { building: 'Buildings', road: 'Roads', bridge: 'Bridges', metro: 'Metro', water_supply: 'Water supply', drainage: 'Drainage', electrical: 'Electrical', mechanical: 'Mechanical', marine: 'Marine', railway: 'Railway', other: 'Other' };
+const tiersText = (r) => ((r?.similar?.tiers) || []).map((t) => `${t.count}×${t.pct}%`).join(' / ') || '—';
+const turnoverText = (r) => {
+  const t = r?.turnover || {};
+  if (!t.basis) return '—';
+  if (t.basis === 'fixed') return `₹${t.amount_cr} Cr (avg ${t.years || 5}y)`;
+  return `${t.basis === 'avg' ? 'avg' : 'total'} ${t.years || 5}y ≥ ${t.pct}%`;
+};
+const parseTiers = (s) => String(s || '').split(/[,/]/).map((x) => x.trim()).filter(Boolean).map((x) => {
+  const m = x.match(/(\d+)\s*[x×*]\s*(\d+(?:\.\d+)?)/i);
+  return m ? { count: Number(m[1]), pct: Number(m[2]) } : null;
+}).filter(Boolean);
+const ago = (ts) => {
+  if (!ts) return 'never';
+  const s = Math.max(0, Date.now() / 1000 - Number(ts));
+  return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
+};
+
+function ScreenerPanel({ toast, base, adminKey }) {
+  const [tab, setTab] = useState('status');
+  const [cfg, setCfg] = useState(null);
+  const [stats, setStats] = useState(null);
+  const [err, setErr] = useState('');
+  const [missing, setMissing] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [newKey, setNewKey] = useState('');
+  const call = useCallback((path, opts = {}) => apiFetch(base, `/admin/bid-agent/screener${path}`, { adminKey, ...opts }), [base, adminKey]);
+
+  const load = useCallback(async () => {
+    setErr('');
+    try {
+      const [c, s] = await Promise.all([call(''), call('/stats')]);
+      setCfg(c); setStats(s); setMissing(false);
+    } catch (e) {
+      const msg = String(e?.message || e);
+      setMissing(/not found|404/i.test(msg)); setErr(msg);
+    }
+  }, [call]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { const t = setInterval(() => { if (tab === 'status') load(); }, 30000); return () => clearInterval(t); }, [load, tab]);
+
+  const act = async (label, fn, done) => {
+    setBusy(label);
+    try { const r = await fn(); if (done) toast(done); return r; } catch (e) { toast(`${label} failed: ${e.message}`); return null; } finally { setBusy(''); }
+  };
+
+  if (missing) {
+    return <Panel code="TSR" title="Tender Screener"><Card><Empty icon={Filter} title="This server doesn't have the Tender Screener yet. Install the latest bid_agent and deploy." action={<Btn icon={RefreshCw} onClick={load}>Check again</Btn>} /></Card></Panel>;
+  }
+  if (!cfg) return <Panel code="TSR" title="Tender Screener"><Card><Empty icon={Loader2} title={err || 'Loading…'} /></Card></Panel>;
+
+  const hb = cfg.heartbeat || {};
+  const today = stats?.today || {};
+  const v = today.verdicts || {};
+  const tabs = [['status', 'Status'], ['providers', 'AI providers'], ['rulebook', 'Rulebook'], ['training', 'Training set'], ['keywords', 'Work-type keywords'], ['recent', 'Recent results']];
+
+  return (
+    <>
+      <Panel code="TSR" title="Tender Screener" note="Picks 'Tenders for you' from the scraped data, per user"
+        right={<div className="flex items-center gap-3">
+          <span style={{ fontSize: 12.5, color: c.ink60 }}>{cfg.enabled ? 'On' : 'Off'}</span>
+          <Toggle checked={!!cfg.enabled} disabled={!!busy} onChange={(on) => act('Switch', async () => setCfg(await call('', { method: 'PUT', body: { enabled: on } })), on ? 'Tender Screener switched on' : 'Tender Screener switched off')} />
+          <Btn icon={RefreshCw} size="sm" onClick={load}>Refresh</Btn>
+        </div>}>
+        {err && <Card style={{ marginBottom: 10 }}><span style={{ color: c.stamp, fontSize: 12.5 }}>{err}</span></Card>}
+        <StatStrip items={[
+          ['Service', cfg.online ? 'Running' : 'No contact', cfg.online ? c.seal : c.amber],
+          ['Screened today', today.tenders || 0, c.ink],
+          ['Eligible', v.eligible || 0, c.seal],
+          ['Borderline', v.borderline || 0, c.amber],
+          ['Check rules', v.check_rules || 0, c.ink60],
+        ]} note={`Last contact ${ago(hb.at)}`} />
+        <div className="flex flex-wrap gap-1 mb-3">
+          {tabs.map(([k, label]) => (
+            <button key={k} onClick={() => setTab(k)} style={{ fontFamily: mono, fontSize: 11.5, padding: '4px 10px', border: `1px solid ${tab === k ? c.indigo : c.rule}`, background: tab === k ? c.indigoSoft : c.card, color: tab === k ? c.indigo : c.ink60 }}>{label}</button>
+          ))}
+        </div>
+        {tab === 'status' && (
+          <Card>
+            <SubHead>Service</SubHead>
+            <RegisterRow label="Switch" value={cfg.enabled ? 'on' : 'off'} tone={cfg.enabled ? c.seal : c.ink60} />
+            <RegisterRow label="Last contact" value={ago(hb.at)} tone={cfg.online ? c.seal : c.amber} />
+            <RegisterRow label="Last screening" value={ago(hb.last_run)} />
+            <RegisterRow label="AI answers (last run)" value={Object.entries(hb.ai || {}).map(([k, n]) => `${k} ${n}`).join(' · ') || 'keywords only'} />
+            <RegisterRow label="This week" value={`${stats?.week?.tenders || 0} tenders`} />
+            {hb.builder && <RegisterRow label="Rulebook builder" value={hb.builder.message || `${hb.builder.read || 0} read · ${hb.builder.proposed || 0} proposed`} />}
+            {(hb.errors || []).length > 0 && (
+              <div className="mt-3" style={{ fontSize: 11.5, color: c.stamp, fontFamily: mono }}>{hb.errors.slice(-5).map((e, i) => <div key={i}>{e}</div>)}</div>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Btn icon={Play} busy={busy === 'Run'} onClick={() => act('Run', () => call('/run-now', { method: 'POST' }), 'Runs within a minute')}>Run now</Btn>
+              <Btn icon={RotateCcw} busy={busy === 'Rescreen'} onClick={() => act('Rescreen', () => call('/rescreen', { method: 'POST' }), 'All open tenders will be screened again')}>Re-screen all open tenders</Btn>
+            </div>
+            <div className="mt-4"><SubHead>Screener key</SubHead></div>
+            <p style={{ fontSize: 12, color: c.ink60 }}>The service authenticates with this key. {cfg.key_set ? 'A key is set.' : 'No key yet.'} After creating one, put it in <Mono>deploy/oci/.env</Mono> as <Mono>SCREENER_KEY=…</Mono> and redeploy. Rotating it disconnects the service until the new key is deployed.</p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Btn icon={Key} busy={busy === 'Key'} onClick={() => { if (cfg.key_set && !window.confirm('Replace the screener key? The running service stops until the new key is deployed.')) return; act('Key', async () => { const r = await call('/key', { method: 'POST' }); setNewKey(r.key); load(); }); }}>{cfg.key_set ? 'Rotate key' : 'Create key'}</Btn>
+              {newKey && <><Mono style={{ fontSize: 11.5, background: c.paper, padding: '3px 6px', userSelect: 'all' }}>{newKey}</Mono><Btn icon={Copy} size="sm" onClick={() => { navigator.clipboard?.writeText(newKey); toast('Key copied'); }}>Copy</Btn></>}
+            </div>
+          </Card>
+        )}
+        {tab === 'providers' && <ScreenerProviders cfg={cfg} setCfg={setCfg} call={call} toast={toast} />}
+        {tab === 'rulebook' && <ScreenerRulebook call={call} toast={toast} workTypes={cfg.work_types} />}
+        {tab === 'training' && <ScreenerTraining call={call} toast={toast} base={base} adminKey={adminKey} workTypes={cfg.work_types} />}
+        {tab === 'keywords' && <ScreenerKeywords call={call} toast={toast} />}
+        {tab === 'recent' && <ScreenerRecent call={call} />}
+      </Panel>
+    </>
+  );
+}
+
+function ScreenerProviders({ cfg, setCfg, call, toast }) {
+  const [rows, setRows] = useState(() => (cfg.providers || []).map((p) => ({ ...p, api_key: undefined, keyIn: '' })));
+  const [opts, setOpts] = useState(cfg.options || {});
+  const [saving, setSaving] = useState(false);
+  const [tests, setTests] = useState({});
+  const set = (i, patch) => setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const move = (i, d) => setRows((rs) => { const a = [...rs]; const j = i + d; if (j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; });
+  const save = async () => {
+    setSaving(true);
+    try {
+      const providers = rows.map((r) => ({ name: r.name, label: r.label || r.name, base_url: r.base_url, model: r.model, enabled: !!r.enabled, ...(r.keyIn ? { api_key: r.keyIn } : r.removeKey ? { api_key: '' } : {}) }));
+      const out = await call('', { method: 'PUT', body: { providers, options: { batch_size: Number(opts.batch_size) || 50, rpm: Number(opts.rpm) || 20, borderline_pct: Number(opts.borderline_pct) || 10 } } });
+      setCfg(out); setRows(out.providers.map((p) => ({ ...p, keyIn: '' }))); toast('AI providers saved');
+    } catch (e) { toast(`Save failed: ${e.message}`); } finally { setSaving(false); }
+  };
+  const test = async (name) => {
+    setTests((t) => ({ ...t, [name]: { busy: true } }));
+    try { const r = await call('/test-provider', { method: 'POST', body: { name } }); setTests((t) => ({ ...t, [name]: r })); } catch (e) { setTests((t) => ({ ...t, [name]: { ok: false, error: e.message } })); }
+  };
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
+  return (
+    <Card>
+      <SubHead>Tried in this order; on a rate limit or error the next one is used, then keywords</SubHead>
+      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>Free API keys: Groq — console.groq.com; Google Gemini — aistudio.google.com; OpenRouter — openrouter.ai. Keys are stored on the server and never shown again. Save first, then Test (it uses the saved settings).</p>
+      <div style={{ overflowX: 'auto' }}>
+        <table className="w-full" style={{ borderCollapse: 'collapse', minWidth: 900 }}>
+          <thead><tr><th style={th}>On</th><th style={th}>Provider</th><th style={th}>Base URL</th><th style={th}>Model</th><th style={th}>API key</th><th style={th}>Order</th><th style={th}>Test</th></tr></thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={r.name}>
+                <td style={td}><Toggle checked={!!r.enabled} onChange={(on) => set(i, { enabled: on })} /></td>
+                <td style={td}><div style={{ fontWeight: 500 }}>{r.label || r.name}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{r.name}</Mono></td>
+                <td style={td}><TextIn value={r.base_url} onChange={(x) => set(i, { base_url: x })} w={260} /></td>
+                <td style={td}><TextIn value={r.model} onChange={(x) => set(i, { model: x })} w={200} /></td>
+                <td style={td}>
+                  <TextIn type="password" value={r.keyIn} onChange={(x) => set(i, { keyIn: x, removeKey: false })} placeholder={r.api_key_set ? `set (${r.api_key_hint})` : r.name === 'ollama' ? 'not needed' : 'paste key'} w={170} />
+                  {r.api_key_set && <button className="ml-2 underline" style={{ fontSize: 11, color: r.removeKey ? c.stamp : c.ink60 }} onClick={() => set(i, { removeKey: !r.removeKey, keyIn: '' })}>{r.removeKey ? 'will remove' : 'remove'}</button>}
+                </td>
+                <td style={td}><Btn size="sm" onClick={() => move(i, -1)} disabled={i === 0}>↑</Btn> <Btn size="sm" onClick={() => move(i, 1)} disabled={i === rows.length - 1}>↓</Btn></td>
+                <td style={td}>
+                  <Btn size="sm" icon={Zap} busy={tests[r.name]?.busy} onClick={() => test(r.name)}>Test</Btn>
+                  {tests[r.name] && !tests[r.name].busy && tests[r.name].ok !== undefined && (
+                    <div style={{ fontSize: 11, marginTop: 4, color: tests[r.name].ok ? c.seal : c.stamp, maxWidth: 260, wordBreak: 'break-word' }}>
+                      {tests[r.name].ok ? `${tests[r.name].ms} ms · ${tests[r.name].answer}` : tests[r.name].error}
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="mt-3 flex flex-wrap items-end gap-2">
+        <Field label="Titles per AI request" stacked><TextIn value={String(opts.batch_size ?? 50)} onChange={(x) => setOpts((o) => ({ ...o, batch_size: x }))} w={90} /></Field>
+        <Field label="Max requests / minute" stacked><TextIn value={String(opts.rpm ?? 20)} onChange={(x) => setOpts((o) => ({ ...o, rpm: x }))} w={90} /></Field>
+        <Field label="Borderline margin %" stacked><TextIn value={String(opts.borderline_pct ?? 10)} onChange={(x) => setOpts((o) => ({ ...o, borderline_pct: x }))} w={90} /></Field>
+        <Btn variant="primary" icon={Check} busy={saving} onClick={save}>Save</Btn>
+      </div>
+    </Card>
+  );
+}
+
+function ScreenerRulebook({ call, toast, workTypes }) {
+  const [status, setStatus] = useState('proposed');
+  const [rules, setRules] = useState([]);
+  const [open, setOpen] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [evidence, setEvidence] = useState(null);
+  const load = useCallback(async () => {
+    try { setRules((await call(`/rules?status=${status}`)).rules || []); } catch (e) { toast(e.message); }
+  }, [call, status, toast]);
+  useEffect(() => { load(); }, [load]);
+  const action = async (r, a) => { try { await call(`/rules/${r.id}/${a}`, { method: 'POST' }); toast(a === 'approve' ? 'Rule approved' : a === 'reject' ? 'Rule rejected' : 'Re-learning queued'); load(); } catch (e) { toast(e.message); } };
+  const showEvidence = async (r) => {
+    if (open === r.id) { setOpen(null); return; }
+    setOpen(r.id); setEvidence(null);
+    try { setEvidence(await call(`/rules/${r.id}/evidence`)); } catch (e) { toast(e.message); }
+  };
+  const saveEdit = async (approve) => {
+    try {
+      const body = { dept_name: edit.dept_name, dept_pattern: edit.dept_pattern, work_type: edit.work_type, note: edit.note || '',
+        similar: { tiers: parseTiers(edit.tiers) },
+        turnover: edit.basis ? (edit.basis === 'fixed' ? { basis: 'fixed', amount_cr: Number(edit.amount) || 0, years: Number(edit.years) || 5 } : { basis: edit.basis, pct: Number(edit.pct) || 0, years: Number(edit.years) || 5 }) : {} };
+      const r = edit.id ? await call(`/rules/${edit.id}`, { method: 'PUT', body }) : await call('/rules', { method: 'POST', body });
+      if (approve) await call(`/rules/${r.id}/approve`, { method: 'POST' });
+      toast(approve ? 'Rule saved and approved' : 'Rule saved'); setEdit(null); load();
+    } catch (e) { toast(`Save failed: ${e.message}`); }
+  };
+  const startEdit = (r) => setEdit({ id: r?.id, dept_name: r?.dept_name || '', dept_pattern: r?.dept_pattern || '', work_type: r?.work_type || 'building', tiers: (r?.similar?.tiers || []).map((t) => `${t.count}x${t.pct}`).join(', '), basis: r?.turnover?.basis || 'avg', pct: r?.turnover?.pct ?? '', years: r?.turnover?.years ?? 5, amount: r?.turnover?.amount_cr ?? '', note: r?.note || '' });
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        {['proposed', 'changed', 'varies', 'approved', 'rejected'].map((s) => (
+          <button key={s} onClick={() => setStatus(s)} style={{ fontFamily: mono, fontSize: 11, padding: '3px 9px', border: `1px solid ${status === s ? c.indigo : c.rule}`, background: status === s ? c.indigoSoft : c.card, color: status === s ? c.indigo : c.ink60, textTransform: 'capitalize' }}>{s === 'changed' ? 'Changed?' : s}</button>
+        ))}
+        <span className="flex-1" />
+        <Btn size="sm" icon={Plus} onClick={() => startEdit(null)}>Add a rule by hand</Btn>
+      </div>
+      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>Rules are learned from the Training set and apply only once approved. Similar works are written as count × % of the tender value (e.g. 1×60%, 2×40%, 3×30%). Department patterns (comma separated) also match other spellings in the portal's organisation name.</p>
+      {edit && (
+        <div className="mb-3 p-3" style={{ border: `1px solid ${c.indigo}`, background: c.indigoSoft }}>
+          <div className="flex flex-wrap items-end gap-2">
+            <Field label="Department" stacked><TextIn value={edit.dept_name} onChange={(x) => setEdit((e) => ({ ...e, dept_name: x }))} w={260} /></Field>
+            <Field label="Also matches (comma separated)" stacked><TextIn value={edit.dept_pattern} onChange={(x) => setEdit((e) => ({ ...e, dept_pattern: x }))} w={260} placeholder="BMC, Municipal Corporation of Greater Mumbai" /></Field>
+            <Field label="Work type" stacked><Select value={edit.work_type} onChange={(x) => setEdit((e) => ({ ...e, work_type: x }))} options={(workTypes || []).map((w) => ({ value: w, label: WT_LABEL[w] || w }))} /></Field>
+          </div>
+          <div className="flex flex-wrap items-end gap-2 mt-2">
+            <Field label="Similar works (count×%)" stacked><TextIn value={edit.tiers} onChange={(x) => setEdit((e) => ({ ...e, tiers: x }))} w={200} placeholder="1x60, 2x40, 3x30" /></Field>
+            <Field label="Turnover basis" stacked><Select value={edit.basis} onChange={(x) => setEdit((e) => ({ ...e, basis: x }))} options={[{ value: 'avg', label: 'Average' }, { value: 'total', label: 'Total' }, { value: 'fixed', label: 'Fixed amount' }, { value: '', label: 'None' }]} w={130} /></Field>
+            {edit.basis === 'fixed'
+              ? <Field label="Amount ₹ Cr" stacked><TextIn value={String(edit.amount)} onChange={(x) => setEdit((e) => ({ ...e, amount: x }))} w={90} /></Field>
+              : <Field label="% of value" stacked><TextIn value={String(edit.pct)} onChange={(x) => setEdit((e) => ({ ...e, pct: x }))} w={80} /></Field>}
+            <Field label="Years" stacked><TextIn value={String(edit.years)} onChange={(x) => setEdit((e) => ({ ...e, years: x }))} w={60} /></Field>
+            <Btn variant="primary" icon={Check} onClick={() => saveEdit(true)}>Save & approve</Btn>
+            <Btn onClick={() => saveEdit(false)}>Save</Btn>
+            <Btn onClick={() => setEdit(null)}>Cancel</Btn>
+          </div>
+        </div>
+      )}
+      {!rules.length ? <Empty icon={FileText} title={status === 'proposed' ? 'No proposed rules. Add training tenders and click Train.' : 'None.'} /> : (
+        <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+          <thead><tr><th style={th}>Department</th><th style={th}>Work</th><th style={th}>Similar works</th><th style={th}>Turnover</th><th style={th}>Samples</th><th style={th} /></tr></thead>
+          <tbody>
+            {rules.map((r) => (
+              <React.Fragment key={r.id}>
+                <tr>
+                  <td style={td}><div style={{ fontWeight: 500 }}>{r.dept_name || r.dept_key}</div>{r.dept_pattern && <div style={{ fontSize: 11, color: c.ink60 }}>also: {r.dept_pattern}</div>}{r.status === 'changed' && <div style={{ fontSize: 11, color: c.amber }}>Differs from the approved rule #{r.replaces_id}</div>}</td>
+                  <td style={td}>{WT_LABEL[r.work_type] || r.work_type}</td>
+                  <td style={td}><Mono>{tiersText(r)}</Mono></td>
+                  <td style={td}><Mono>{turnoverText(r)}</Mono></td>
+                  <td style={td}><button className="underline" style={{ color: c.indigo, fontSize: 12 }} onClick={() => showEvidence(r)}>{r.agree || 0} of {r.samples || 0} agree</button></td>
+                  <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    {r.status !== 'approved' && <Btn size="sm" variant="primary" icon={Check} onClick={() => action(r, 'approve')}>Approve</Btn>}{' '}
+                    <Btn size="sm" icon={Pencil} onClick={() => startEdit(r)}>Edit</Btn>{' '}
+                    {r.status !== 'rejected' && <Btn size="sm" icon={X} onClick={() => action(r, 'reject')}>Reject</Btn>}{' '}
+                    <Btn size="sm" icon={RotateCcw} onClick={() => action(r, 'relearn')}>Re-learn</Btn>
+                  </td>
+                </tr>
+                {open === r.id && (
+                  <tr><td colSpan={6} style={{ ...td, background: c.paper }}>
+                    {!evidence ? 'Loading…' : !evidence.evidence.length ? 'No evidence (added by hand).' : evidence.evidence.map((ev) => (
+                      <div key={ev.id} className="mb-2">
+                        <div style={{ fontSize: 12 }}><b>Tender #{ev.tender_db_id || 'upload'}</b> · value {ev.value_cr ? `₹${ev.value_cr} Cr` : '—'} · {(ev.tiers || []).map((t) => `${t.count}×${t.pct}%`).join(' / ') || 'no similar-work rule'} · {ev.turnover?.basis ? turnoverText({ turnover: ev.turnover }) : 'no turnover rule'} · read by {ev.source_model}{ev.notes ? ` · note: ${ev.notes}` : ''}</div>
+                        {(ev.criteria || []).filter((x) => /similar|turnover/i.test(`${x.metric} ${x.subject} ${x.requirement}`)).slice(0, 6).map((x, i) => (
+                          <div key={i} style={{ fontSize: 11.5, color: c.ink60, paddingLeft: 10 }}>{x.ref} {x.requirement}</div>
+                        ))}
+                        {(ev.criteria_pages || []).length > 0 && <div style={{ fontSize: 11, color: c.ink40, paddingLeft: 10 }}>from {(ev.criteria_pages || []).map((p) => `${p.file} p${p.start_page}-${p.end_page}`).join('; ')}</div>}
+                      </div>
+                    ))}
+                  </td></tr>
+                )}
+              </React.Fragment>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
+function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
+  const [b, setB] = useState(null);
+  const [items, setItems] = useState([]);
+  const [q, setQ] = useState('');
+  const [cands, setCands] = useState([]);
+  const [notes, setNotes] = useState('');
+  const [up, setUp] = useState({ dept_name: '', work_type: 'building', value_cr: '', notes: '', files: null });
+  const [busy, setBusy] = useState('');
+  const load = useCallback(async () => {
+    try { const [bb, tt] = await Promise.all([call('/builder'), call('/training')]); setB(bb); setItems(tt.items || []); } catch (e) { toast(e.message); }
+  }, [call, toast]);
+  useEffect(() => { load(); }, [load]);
+  const saveBuilder = async (patch) => { try { setB(await call('/builder', { method: 'PUT', body: patch })); } catch (e) { toast(e.message); } };
+  const search = async () => { try { setCands((await call(`/training/candidates?q=${encodeURIComponent(q)}`)).items || []); } catch (e) { toast(e.message); } };
+  const add = async (t, wt) => { try { await call('/training', { method: 'POST', body: { tender_db_id: t.id, work_type: wt || t.work_type, notes } }); toast('Added to training'); load(); } catch (e) { toast(e.message); } };
+  const upload = async () => {
+    if (!up.files?.length || !up.dept_name || !up.value_cr) { toast('Choose files and enter department and value'); return; }
+    setBusy('upload');
+    try {
+      const fd = new FormData();
+      [...up.files].forEach((f) => fd.append('files', f));
+      ['dept_name', 'work_type', 'value_cr', 'notes'].forEach((k) => fd.append(k, up[k]));
+      const res = await fetch(`${String(base).replace(/\/+$/, '')}/admin/bid-agent/screener/training/upload`, { method: 'POST', headers: { 'x-admin-key': adminKey }, body: fd });
+      if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+      toast('Documents uploaded'); setUp({ dept_name: '', work_type: up.work_type, value_cr: '', notes: '', files: null }); load();
+    } catch (e) { toast(`Upload failed: ${e.message}`); } finally { setBusy(''); }
+  };
+  const patch = async (it, body) => { try { await call(`/training/${it.id}`, { method: 'PATCH', body }); load(); } catch (e) { toast(e.message); } };
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
+  const wtOpts = (workTypes || []).map((w) => ({ value: w, label: WT_LABEL[w] || w }));
+  const tone = { read: c.seal, failed: c.stamp, reading: c.indigo, queued: c.amber };
+  return (
+    <>
+      <Card style={{ marginBottom: 10 }}>
+        <SubHead>Rulebook builder</SubHead>
+        {!b ? 'Loading…' : (
+          <div className="flex flex-wrap items-end gap-3">
+            <Field label="Builder" stacked><div className="flex items-center gap-2"><Toggle checked={!!b.builder.enabled} onChange={(on) => saveBuilder({ enabled: on })} /><span style={{ fontSize: 12 }}>{b.builder.enabled ? 'On' : 'Off'}</span></div></Field>
+            <Field label="Reader model (reads the criteria)" stacked><Select value={b.builder.reader || ''} onChange={(x) => saveBuilder({ reader: x })} options={[{ value: '', label: 'Choose…' }, ...b.readers.map((r) => ({ value: r.name, label: r.label }))]} w={240} /></Field>
+            <Field label="Monthly read limit" stacked><TextIn value={String(b.builder.monthly_cap ?? 100)} onChange={(x) => setB((o) => ({ ...o, builder: { ...o.builder, monthly_cap: x } }))} w={90} /></Field>
+            <Btn size="sm" onClick={() => saveBuilder({ monthly_cap: Number(b.builder.monthly_cap) || 0 })}>Save limit</Btn>
+            <RegisterRow label="Reads this month" value={String(b.reads_this_month)} />
+            <Btn variant="primary" icon={Play} onClick={async () => { await call('/builder/train', { method: 'POST' }); toast('Training starts within a minute'); }} disabled={!b.builder.enabled || !b.builder.reader}>Train</Btn>
+          </div>
+        )}
+        {b && !b.builder.reader && <p className="mt-2" style={{ fontSize: 12, color: c.amber }}>Choose a reader model to start. Claude reads tender pages most accurately (paid); free providers read text only.</p>}
+      </Card>
+
+      <Card style={{ marginBottom: 10 }}>
+        <SubHead>Add downloaded tenders</SubHead>
+        <div className="flex flex-wrap items-end gap-2">
+          <Field label="Search (tender ID, title, department)" stacked><TextIn value={q} onChange={setQ} w={300} /></Field>
+          <Field label="Note for the reader (optional)" stacked><TextIn value={notes} onChange={setNotes} w={300} placeholder="e.g. criteria in NIT clause 4" /></Field>
+          <Btn icon={Search} onClick={search}>Search</Btn>
+        </div>
+        {cands.length > 0 && (
+          <table className="w-full mt-2" style={{ borderCollapse: 'collapse' }}>
+            <tbody>
+              {cands.map((t) => (
+                <tr key={t.id}>
+                  <td style={td}><div style={{ fontWeight: 500 }}>{t.title}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{t.tender_id} · {t.dept_name}</Mono></td>
+                  <td style={td}>{t.value_cr != null ? `₹${t.value_cr} Cr` : '—'}</td>
+                  <td style={td}><Select value={t.work_type} onChange={(x) => setCands((cs) => cs.map((cc) => (cc.id === t.id ? { ...cc, work_type: x } : cc)))} options={wtOpts} w={140} /></td>
+                  <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" icon={Plus} onClick={() => add(t)}>Add to training</Btn></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+
+      <Card style={{ marginBottom: 10 }}>
+        <SubHead>Upload documents of another tender</SubHead>
+        <div className="flex flex-wrap items-end gap-2">
+          <Field label="Department" stacked><TextIn value={up.dept_name} onChange={(x) => setUp((u) => ({ ...u, dept_name: x }))} w={240} /></Field>
+          <Field label="Work type" stacked><Select value={up.work_type} onChange={(x) => setUp((u) => ({ ...u, work_type: x }))} options={wtOpts} w={140} /></Field>
+          <Field label="Tender value ₹ Cr" stacked><TextIn value={up.value_cr} onChange={(x) => setUp((u) => ({ ...u, value_cr: x }))} w={100} /></Field>
+          <Field label="Note (optional)" stacked><TextIn value={up.notes} onChange={(x) => setUp((u) => ({ ...u, notes: x }))} w={220} /></Field>
+          <input type="file" multiple onChange={(e) => setUp((u) => ({ ...u, files: e.target.files }))} style={{ fontSize: 12 }} />
+          <Btn icon={Upload} busy={busy === 'upload'} onClick={upload}>Upload</Btn>
+        </div>
+      </Card>
+
+      <Card pad={false}>
+        {!items.length ? <Empty icon={FileText} title="No training tenders yet." /> : (
+          <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+            <thead><tr><th style={th}>Tender</th><th style={th}>Department</th><th style={th}>Work</th><th style={th}>Value</th><th style={th}>Note</th><th style={th}>Status</th><th style={th} /></tr></thead>
+            <tbody>
+              {items.map((it) => (
+                <tr key={it.id}>
+                  <td style={td}><div style={{ fontWeight: 500 }}>{it.title}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{it.tender_ref || 'upload'}</Mono></td>
+                  <td style={td}>{it.dept_name}</td>
+                  <td style={td}><Select value={it.work_type} onChange={(x) => patch(it, { work_type: x })} options={wtOpts} w={130} /></td>
+                  <td style={td}>{it.value_cr != null ? `₹${it.value_cr} Cr` : '—'}</td>
+                  <td style={{ ...td, fontSize: 11.5, color: c.ink60, maxWidth: 220 }}>{it.notes}</td>
+                  <td style={td}><Mono style={{ color: tone[it.status] || c.ink }}>{it.status}</Mono>{it.error && <div style={{ fontSize: 11, color: c.stamp, maxWidth: 220 }}>{it.error}</div>}{it.source_model && <div style={{ fontSize: 10.5, color: c.ink40 }}>{it.source_model}</div>}</td>
+                  <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <Btn size="sm" icon={RotateCcw} onClick={async () => { await call(`/training/${it.id}/reread`, { method: 'POST' }); load(); }}>Re-read</Btn>{' '}
+                    <Btn size="sm" variant="danger" icon={Trash2} onClick={async () => { if (!window.confirm('Remove this training tender and its evidence?')) return; await call(`/training/${it.id}`, { method: 'DELETE' }); load(); }}>Remove</Btn>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </>
+  );
+}
+
+function ScreenerKeywords({ call, toast }) {
+  const [kw, setKw] = useState(null);
+  useEffect(() => { call('/keywords').then((r) => setKw(Object.fromEntries((r.work_types || []).map((w) => [w, (r.keywords[w] || []).join(', ')])))).catch((e) => toast(e.message)); }, [call, toast]);
+  if (!kw) return <Card>Loading…</Card>;
+  const save = async () => {
+    try { await call('/keywords', { method: 'PUT', body: { keywords: Object.fromEntries(Object.entries(kw).map(([k, v]) => [k, v.split(',').map((x) => x.trim()).filter(Boolean)])) } }); toast('Keywords saved; open tenders will be re-screened'); } catch (e) { toast(e.message); }
+  };
+  return (
+    <Card>
+      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>Titles are matched against these words first (in this order); unclear titles go to the AI providers. Comma separated.</p>
+      {Object.keys(kw).map((w) => (
+        <div key={w} className="flex items-start gap-2 mb-2">
+          <span style={{ width: 120, fontSize: 12.5, paddingTop: 5 }}>{WT_LABEL[w] || w}</span>
+          <textarea value={kw[w]} onChange={(e) => setKw((o) => ({ ...o, [w]: e.target.value }))} rows={2} style={{ flex: 1, fontFamily: mono, fontSize: 12, padding: '4px 6px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink }} />
+        </div>
+      ))}
+      <Btn variant="primary" icon={Check} onClick={save}>Save keywords</Btn>
+    </Card>
+  );
+}
+
+function ScreenerRecent({ call }) {
+  const [items, setItems] = useState(null);
+  useEffect(() => { call('/recent?limit=50').then((r) => setItems(r.items || [])).catch(() => setItems([])); }, [call]);
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
+  if (!items) return <Card>Loading…</Card>;
+  return (
+    <Card pad={false}>
+      {!items.length ? <Empty icon={Filter} title="Nothing screened yet." /> : (
+        <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+          <thead><tr><th style={th}>Tender</th><th style={th}>Department</th><th style={th}>Value</th><th style={th}>Work type</th><th style={th}>Verdict</th><th style={th}>When</th></tr></thead>
+          <tbody>
+            {items.map((i) => (
+              <tr key={i.tender_db_id}>
+                <td style={td}><div>{i.title}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{i.tender_id}</Mono></td>
+                <td style={td}>{i.dept_name}</td>
+                <td style={td}>{i.value_cr != null ? `₹${i.value_cr} Cr` : '—'}</td>
+                <td style={td}>{WT_LABEL[i.work_type] || i.work_type} <span style={{ fontSize: 10.5, color: c.ink40 }}>({i.source})</span></td>
+                <td style={td}><Mono>{i.verdict || '—'}</Mono></td>
+                <td style={td}>{ago(i.evaluated_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
+
 // AI providers for the Bid Agent. The server lists the ones it can run in config.providers
 // (older servers: Claude only); the rest show as disabled.
 const BID_AGENT_PROVIDERS = [
@@ -3926,6 +4365,7 @@ const NAV = [
   { code: 'CAP', key: 'captcha', label: 'Captchas', icon: Eye, badge: true },
   { code: 'USR', key: 'users',   label: 'Users',    icon: Users },
   { code: 'BID', key: 'bidagent', label: 'Bid Agent', icon: Sparkles },
+  { code: 'TSR', key: 'screener', label: 'Tender Screener', icon: Filter },
   { code: 'FS',  key: 'storage', label: 'Files',    icon: Folder },
   { code: 'LOG', key: 'logs',    label: 'Logs',     icon: Terminal },
   { code: 'DB',  key: 'db',      label: 'Database', icon: Database },
@@ -4034,7 +4474,7 @@ export default function BidManagerControl() {
   }, [bases, env, keyVal]);
   const toast = useCallback((m) => { setToastMsg(m); setTimeout(() => setToastMsg(null), 2600); }, []);
 
-  const Body = { server: ServerPanel, config: ConfigPanel, scraper: ScraperPanel, archive: ArchivePanel, jobs: JobsPanel, captcha: CaptchaPanel, users: UsersPanel, bidagent: BidAgentPanel, storage: StoragePanel, logs: LogsPanel, db: DbPanel }[tab];
+  const Body = { server: ServerPanel, config: ConfigPanel, scraper: ScraperPanel, archive: ArchivePanel, jobs: JobsPanel, captcha: CaptchaPanel, users: UsersPanel, bidagent: BidAgentPanel, screener: ScreenerPanel, storage: StoragePanel, logs: LogsPanel, db: DbPanel }[tab];
 
   return (
     <div style={{ background: c.paper, minHeight: '100vh', fontFamily: sans, color: c.ink }}>

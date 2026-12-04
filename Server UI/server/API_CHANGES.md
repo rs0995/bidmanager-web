@@ -259,6 +259,8 @@ There are no operator search routes: searches come from users. The operator only
 - **Checklist rows and projects** the agent creates are written into the owner's `/client/sync` data (rows: `subfolder: "Ready Docs"`, `status: "Pending"`; files as `server_file`). Apps see them on their next pull. If the tender has no project yet, the agent creates it. Server-made ids start at 9,000,000.
 - **Company profile** (per owner) is used to pre-fill forms and to check criteria. Only org admins (or individuals) can edit it.
 - **Fast, short answers** (2026-11-05 update): chat turns run on the *chat model* (`bid_agent_chat_model`, default `claude-sonnet-5-5`, effort low); reading documents (criteria, forms, scanned pages) stays on the *document model* (`bid_agent_model`). The tender's key pages are given to the chat model as documents (uploaded once with the Files API, prompt-cached), and the reply **streams**: while `status == "working"`, GET chat returns `partial` = the reply so far. Show it as the assistant's bubble in progress; poll every ~0.9 s while working.
+- **Parallel, and only what's asked** (2026-11-07): tender files are read and sorted into sections in parallel; after that the agent reads only the parts a request needs (criteria for the prequal / eligibility, forms for form extraction, both for the checklist) and reads both at the same time when both are needed. Forms are converted and filled in parallel. Several requests in one message run together (the checklist waits for the forms it attaches). The stored analysis carries `parts` (`["criteria"]`, `["forms"]` or both); a later request reads just the missing part. No route or response shape changed.
+- **Qualification criteria are read by Claude** (2026-11-07): with an API key, Claude finds the criteria pages (from an outline of every page) and reads them as the PDF pages themselves (text, tables, layout; scanned pages too). Criteria read by the basic rule reader (no key, or Claude failed) carry `source: "heuristic"` (+ `ai_error`), the chat says so, and they are re-read by Claude on the next request once a key works. Rules are used only without a key or as a fallback.
 - **Open anywhere**: the chat is per tender and works without a project (a project is made only when the agent saves files or checklist rows). `GET /client/bid-agent/recent` lists the tenders the owner chatted about.
 - **Training** (shared by the owner; members read, org admins / individuals edit; 403 `org_admin_only` otherwise):
   - *Standing instructions*: free text added to every chat's instructions (after the operator's global instructions).
@@ -338,3 +340,115 @@ No route or response shape changes. What changes is when a download job fails:
 - **New order:** items come back in portal order: by `website_id`, then `site_order`. Organisations without a `site_order` follow, A–Z by name. Before, the list was A–Z by name across all portals. Paging and `total` are unchanged.
 - **When it fills in:** `site_order` is stored on each portal's next organisation-list fetch (the daily list update), and is renumbered on every fetch. Until then it is `null`, and those organisations keep the A–Z order.
 - Bidwise, BM Pro and Client UI can show organisations in the portal's order. Bidwise already reads `site_order` (sorted: available first, then by portal, then `site_order`). The operator `/v1` organisation list is unchanged.
+
+---
+
+## 9. Pre-bid meeting reminder pushes (LIVE since 2026-12-04)
+
+The server pushes a reminder before a tender's pre-bid meeting, from the 30 s push pass, so it works with the app closed. Asked for by the Bidwise session.
+
+**Sync blob keys** (through `/client/sync`):
+- **`prebidReminderIds`** (shared): portal tender ids (the same values as `bookmarkTenderIds`, **not** row ids) whose reminder is switched on.
+- **`prebidReminderOffIds`** (shared): portal tender ids switched off explicitly. This only matters with auto mode.
+- Both are in `SECTION_KEYS["bookmarks"]`. So they're shared across an organisation (one member's switch applies to everyone) and hidden without the bookmarks section.
+- They merge like `bookmarkTenderIds`: union, plus `removed` deltas. Values are stored upper-cased with whitespace collapsed.
+- **`notificationPrefs.prebidLeads`** (personal): minutes before the meeting, any of `1440, 240, 120, 60`. Absent means `[1440, 120]`; `[]` means no pre-bid pushes. The prefs `updatedAt` rule applies as usual.
+- **`notificationPrefs.prebidAutoBookmarked`** (personal, default false): every bookmarked tender counts as switched on, unless it's in `prebidReminderOffIds`.
+
+**Push rules:**
+- **Who gets reminded:** every device of the user, whichever app. For an org member, the switches come from the org's shared data.
+- **Which tenders:** `prebidReminderIds`, plus (with auto mode) bookmarks minus `prebidReminderOffIds`. Archived tenders are skipped.
+- **Which dates count:** `pre_bid_meeting_date` is read as IST with the closing-date formats. "NA", "N/A", or a date with no time of day gets no reminder. About 90% of active tenders have no pre-bid date.
+- **Nearest lead only:** once the meeting is within a lead, ONE push goes out, for the nearest (smallest) lead crossed. That lead and every larger one are marked sent. So switching on 30 min before a meeting sends one "in 30 minutes" push, not one per lead. A later, smaller lead still fires at its own time.
+- **No daytime window:** unlike closing reminders, these fire at any hour.
+- **Once each:** each reminder goes out once per device, tender, lead and meeting time (table `prebid_push_sent`; rows go a week after the meeting). A moved meeting reminds again.
+- **Text:** title `Pre-bid meeting`, body `“<title>” pre-bid meeting in 2 hours (15:00).` The time part reads `in N minutes` / `in N hours` / `in 1 day (tomorrow 11:30)` / `in 3 days (27 Nov 11:30)`. It counts the actual time left, not the lead.
+- **Payload:** `thread_id: "tender"`, `tenderId: <db id>` (the same as tender-change pushes, so a tap opens the tender). The badge goes up by 1.
+
+---
+
+## 10. Tender Screener — "Tenders for you" (LIVE since 2026-12-04; switched off until the operator turns it on)
+
+### Concepts
+- **What it is:** a separate service (folder `Tender Screener/`, compose service `screener` next to
+  the backend) that picks, for each user, the scraped tenders worth looking at, **without reading
+  tender documents**.
+- **Per tender:**
+  - Tender value (₹ Cr) from the listing text.
+  - Work type (building, road, bridge, metro, water_supply, drainage, electrical, mechanical,
+    marine, railway, other): keyword list first, then free AI providers (OpenAI-compatible: Groq,
+    Gemini, OpenRouter, Ollama) in the console's order; "guessed" when all fail.
+  - The approved **rule** for its department and work type: the organisation's own override
+    first, then the shared rulebook.
+  - The **verdict** against the organisation's **Our limits**.
+- **Verdicts:**
+  - `eligible`, or `borderline` (within the margin, default 10%).
+  - `not_eligible`.
+  - `check_rules`: no approved rule. `check_limits`: limits missing. `value_unknown`.
+- **Per user:**
+  - Interests: filters (value range, work types, locations, departments include/exclude) plus
+    free text checked by AI.
+  - `interest` is `yes` / `no` / `""`. Not checked keeps the tender visible.
+- **Rulebook:** learned from training tenders the operator chooses: downloaded scraped tenders, or
+  uploaded documents.
+  - The backend reads their criteria with the Bid Agent reader, using the "reader model" set in the
+    console.
+  - The service turns them into % of value, combines samples, and proposes rules.
+  - Rules apply **only after approval** in the console.
+- **Rule shape:**
+
+  ```json
+  {"similar": {"tiers": [{"count": 1, "pct": 60}, {"count": 2, "pct": 40}, {"count": 3, "pct": 30}]},
+   "turnover": {"basis": "avg|total|fixed", "pct": 30, "years": 5, "amount_cr": 0}}
+  ```
+- **Limits shape** (₹ Cr):
+
+  ```json
+  {"turnover": {"avg_5y_cr", "avg_3y_cr", "total_5y_cr", "total_3y_cr"},
+   "works": {"<work_type>": [largest, 2nd, 3rd]}}
+  ```
+- **When it's off:** the console's ON/OFF switch stops screening; the apps then get
+  `enabled: false` and hide "Tenders for you".
+
+### Client routes (`x-client-key`; 403 `section_forbidden` without `active`)
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/client/screener/status` | `{enabled, last_run, can_edit, work_types}` |
+| GET | `/client/screener/results?verdict=eligible,borderline&since=&include_dismissed=&interested_only=true` | `{enabled, items: [{id, tender_db_id, tender_id, title, organization, location, closing_date, tender_value, verdict, interest, value_cr, max_value_cr, work_type, work_type_source, reasons[], dismissed, evaluated_at}], now}`. Only tenders in the user's sections. Use `since` = previous `now` for alerts. |
+| POST | `/client/screener/results/{tender_db_id}/dismiss?undo=` | Hide / show again for this user. |
+| GET / PUT | `/client/screener/prefs` | `{filters, instructions}`, per user. |
+| GET / PUT | `/client/screener/limits` | `{limits, can_edit, work_types}`; PUT returns 403 `org_admin_only` for members. |
+| GET | `/client/screener/rules` | `{rules (approved, shared), overrides (the organisation's own), can_edit}` |
+| POST / DELETE | `/client/screener/rules[/id]` | The organisation's own override (org admins). |
+
+### Service routes (`x-screener-key`; only the screener service)
+`GET /client/screener-service/config` (on/off, providers with keys, options, keywords, builder, flags, approved
+rules, limits, prefs), `GET .../feed?mode=new|open&after_id=&limit=`, `POST .../results {facts, results}`,
+`POST .../heartbeat`, `GET .../training?status=`, `POST .../read-criteria {training_id}` (runs the criteria reader,
+counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evidence, rules}`.
+
+### Operator routes (`x-admin-key`, under `/admin/bid-agent/screener`)
+| Method | Path | Notes |
+|---|---|---|
+| GET / PUT | `` | `{enabled?, providers?: [{name, label, base_url, model, enabled, api_key?}], options?}`. Keys are write-only: `api_key` absent keeps the stored key, `""` removes it. |
+| POST | `/test-provider` | `{name, title?}` → `{ok, answer|error, ms}` |
+| POST | `/run-now`, `/rescreen` | Flags the service picks up within a minute. |
+| POST | `/key` | Creates or rotates the screener key (shown once). Put it in `deploy/oci/.env` as `SCREENER_KEY`. |
+| GET / PUT | `/keywords` | Work-type keyword lists. |
+| GET / POST | `/rules?status=` / `/rules` | `status`: proposed, changed, varies, approved, rejected. POST adds a rule by hand (proposed). |
+| PUT / DELETE | `/rules/{id}` | Edit / delete. |
+| POST | `/rules/{id}/approve|reject|relearn` | Approving retires the previous approved rule for that department and work type. |
+| GET | `/rules/{id}/evidence` | Sample tenders, values, tiers, criteria rows and pages, notes. |
+| GET / PUT | `/builder` | `{enabled, reader ('' | 'claude' | provider name), monthly_cap}`, plus `reads_this_month` and `readers`. |
+| POST | `/builder/train` | Read queued training items now. |
+| GET / POST | `/training`, `/training/candidates?q=`, `/training` `{tender_db_id, dept_name?, work_type?, value_cr?, notes?}` | |
+| POST | `/training/upload` | multipart `files[]`, `dept_name`, `work_type`, `value_cr`, `notes`. Stored under `project-files/Bid Agent Library/Rulebook training/`. |
+| PATCH / DELETE / POST | `/training/{id}`, `/training/{id}/reread` | |
+| GET | `/orgs`, `/stats`, `/recent` | |
+
+### Deployment
+- `deploy/oci/compose.yaml` has the new `screener` service. `deploy-backend.sh` copies
+  `Tender Screener/` and starts the service once the VM's compose has it (first time: run it with
+  `--with-compose`).
+- Set `SCREENER_KEY` in `.env`.
+- The service runs on the Python standard library only.

@@ -17,3 +17,11 @@ Bid Agent: AI provider and model are now dropdowns (models listed live from the 
 2026-11-24 10:02  Tender lists sort by value and EMD across all tenders on the server (not just the loaded page), with tenders without a value last; the server can also filter by a value range.
 ----
 2026-11-24 10:56  Organisations are listed in the same order as on the portal (filled in on each portal's next organisation-list update).
+----
+2026-11-24 13:30  Phones can get a push reminder before a tender's pre-bid meeting (1 day / 4 h / 2 h / 1 h before, as chosen), shared across an organisation; it works with the app closed.
+----
+2026-11-07 02:48  Bid Agent is faster: it reads only what a request needs (e.g. forms without the criteria) and does independent jobs at the same time.
+----
+2026-11-07 03:08  Qualification criteria are now found and read by Claude from the actual tender pages; the agent says when it had to fall back to the basic reader.
+----
+2026-12-03 14:23  Tender Screener: 'Tenders for you' in Bidwise and the desktop app, picked per user by department rules (learned from tender documents you choose and approve in the console) against your organisation's limits and interests. Switch it on in the console's Tender Screener tab.

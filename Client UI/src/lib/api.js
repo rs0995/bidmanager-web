@@ -1934,6 +1934,19 @@ export const api = {
     if (!response.ok) throw new Error((payload?.detail?.message || payload?.detail) || `Upload failed (HTTP ${response.status}).`);
     return payload;
   },
+  // Tender Screener ("Tenders for you"): server-picked tenders per user, rules and limits.
+  getScreenerStatus: () => requestClient('/client/screener/status'),
+  getScreenerResults: ({ verdict = 'eligible,borderline', since = 0, includeDismissed = false, interestedOnly = true } = {}) =>
+    requestClient(`/client/screener/results?verdict=${encodeURIComponent(verdict)}&since=${Number(since) || 0}&include_dismissed=${includeDismissed}&interested_only=${interestedOnly}`),
+  dismissScreenerResult: (tenderDbId, undo = false) =>
+    requestClient(`/client/screener/results/${Number(tenderDbId)}/dismiss?undo=${undo}`, { method: 'POST' }),
+  getScreenerLimits: () => requestClient('/client/screener/limits'),
+  saveScreenerLimits: (limits) => requestClient('/client/screener/limits', { method: 'PUT', body: limits }),
+  getScreenerPrefs: () => requestClient('/client/screener/prefs'),
+  saveScreenerPrefs: (prefs) => requestClient('/client/screener/prefs', { method: 'PUT', body: prefs }),
+  getScreenerRules: () => requestClient('/client/screener/rules'),
+  saveScreenerOverride: (rule) => requestClient('/client/screener/rules', { method: 'POST', body: rule }),
+  deleteScreenerOverride: (id) => requestClient(`/client/screener/rules/${Number(id)}`, { method: 'DELETE' }),
   getCompanyProfile: () => requestClient('/client/company-profile'),
   saveCompanyProfile: (profile) => requestClient('/client/company-profile', { method: 'PUT', body: profile }),
   // Saves a file the agent made into a local folder (desktop) or downloads it (browser).

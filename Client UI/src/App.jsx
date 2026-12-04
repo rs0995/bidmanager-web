@@ -12,7 +12,7 @@ import {
   Paperclip, FolderCog, Link2, BookOpen, Pencil,
   Palette, RotateCcw, Home, Download, Upload, Rows3, Type, Info, Filter,
   LogOut, LogIn, UserPlus, KeyRound, ArrowLeft, ShieldQuestion,
-  Users, Shield, UserMinus, Check, Ban, Briefcase, Sparkles,
+  Users, Shield, UserMinus, Check, Ban, Briefcase, Sparkles, Target,
 } from 'lucide-react';
 import { api, canonTenderId, tenderKey, PROJECT_BOOKMARK_LOCKED } from './lib/api';
 import { cn, formatINR, formatCrores, timeRemaining } from './lib/utils';
@@ -23,6 +23,7 @@ import {
 import AgentChatPanel from './components/AgentChatPanel';
 import CompanyProfilePage from './components/CompanyProfilePage';
 import BidAgentPage from './components/BidAgentPage';
+import ForYouPage from './components/ForYouPage';
 
 /* ════════════════════════════════════════════════════════════════════════════
    BID MANAGER — CLIENT APP (draft)
@@ -800,7 +801,7 @@ function sidebarKeyGatedOff(key, permissions) {
   // (API_CHANGES.md §1), so Organizations follows it alone — it used to need
   // archived and bookmarks to be off as well, which left the tab visible to a
   // member who'd had only active revoked.
-  if (key === 'organizations') return permissions.active === false;
+  if (key === 'organizations' || key === 'for_you') return permissions.active === false;
   if (key === 'bookmarks') return permissions.bookmarks === false;
   if (key === 'projects' || key === 'archived_projects' || key === 'templates' || key === 'company' || key === 'bid_agent') return permissions.projects === false;
   return false;
@@ -827,6 +828,7 @@ function Sidebar({ active, onNavigate, collapsed, onToggle, badges = {}, permiss
   const mainItems = [
     { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { key: 'tenders', label: 'Online Tenders', icon: Globe },
+    { key: 'for_you', label: 'Tenders for you', icon: Target },
     { key: 'organizations', label: 'Organizations', icon: Building2 },
     { key: 'bookmarks', label: 'Bookmarks', icon: Star },
     { key: 'projects', label: 'Projects', icon: FolderOpen },
@@ -6256,6 +6258,33 @@ export default function App() {
   const qc = useQueryClient();
   const { theme, toggleTheme, sidebarCollapsed, toggleSidebar, notifications } = useAppStore();
   const { data: authSettings, isLoading: authLoading } = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
+  // Tender Screener: an in-app alert for each newly picked tender ("Tenders for you").
+  useEffect(() => {
+    if (!authSettings?.auth_token || authSettings?.permissions?.active === false) return undefined;
+    const KEY = 'bm-screener-seen-at';
+    const check = async () => {
+      try {
+        const since = Number(localStorage.getItem(KEY)) || (Date.now() / 1000 - 86400);
+        const r = await api.getScreenerResults({ since });
+        if (!r?.enabled) return;
+        localStorage.setItem(KEY, String(r.now || Date.now() / 1000));
+        const { addNotification } = useAppStore.getState();
+        const time = new Date().toLocaleString();
+        (r.items || []).slice(0, 10).forEach((it) => addNotification({
+          type: 'new',
+          key: `screener:${it.tender_db_id}`,
+          message: `For you (${it.verdict === 'eligible' ? 'eligible' : 'borderline'}): ${it.title}`,
+          time,
+          tenderId: it.tender_id,
+          tenderDbId: Number(it.id) || undefined,
+        }));
+      } catch { /* offline or older server */ }
+    };
+    check();
+    const t = setInterval(check, 5 * 60 * 1000);
+    return () => clearInterval(t);
+  }, [authSettings?.auth_token, authSettings?.permissions?.active]);
+
   const { data: connected } = useQuery({
     queryKey: ['client-health', authSettings?.server_url, Boolean(authSettings?.auth_token)],
     queryFn: () => api.health(),
@@ -6263,7 +6292,7 @@ export default function App() {
     retry: false,
   });
   const [page, setPage] = useState(() => {
-    const allowed = ['dashboard', 'tenders', 'organizations', 'bookmarks', 'projects', 'templates', 'company', 'bid_agent', 'archived_projects', 'captcha', 'files', 'settings', 'portal_search'];
+    const allowed = ['dashboard', 'tenders', 'organizations', 'bookmarks', 'projects', 'templates', 'company', 'bid_agent', 'for_you', 'archived_projects', 'captcha', 'files', 'settings', 'portal_search'];
     const startupPage = readClientPrefs().startupPage;
     if (startupPage && startupPage !== 'resume' && allowed.includes(startupPage)) return startupPage;
     const saved = localStorage.getItem('bm-client-last-page');
@@ -6495,6 +6524,7 @@ export default function App() {
     templates: <TemplatesPage />,
     company: <CompanyProfilePage />,
     bid_agent: <BidAgentPage onNavigate={navigate} />,
+    for_you: <ForYouPage />,
     files: <FilesPage />,
     settings: <SettingsPage />,
     portal_search: <PortalSearchPage onOpenTender={openTenderDetails} />,

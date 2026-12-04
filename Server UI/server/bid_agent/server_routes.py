@@ -196,8 +196,10 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                 continue
         return n
 
-    def analyse(owner: str, tender: dict, overrides: dict, log: Callable[[str], None]) -> dict:
-        """Reads the tender's documents and stores the result for the owner."""
+    def analyse(owner: str, tender: dict, overrides: dict, log: Callable[[str], None],
+                parts=agent.PARTS, previous: Optional[dict] = None) -> dict:
+        """Reads the tender's documents (only ``parts`` after the section map), merges the
+        result with the parts read before (``previous``) and stores it for the owner."""
         work = tempfile.mkdtemp(prefix="bidpack_")
         try:
             log("Collecting the tender’s documents…")
@@ -205,7 +207,9 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
             if not n:
                 raise RuntimeError("No downloaded documents are available for this tender yet. Request the documents first.")
             profile = store.get_company_profile(owner)
-            result = agent.analyze_files(work, tender, store, make_llm(log), profile, log=log, overrides=overrides)
+            result = agent.analyze_files(work, tender, store, make_llm(log), profile, log=log, overrides=overrides,
+                                         parts=parts)
+            result = agent.merge_results(previous, result)
             store.save_analysis(owner, tender["id"], status="completed", result=result, error="")
             return result
         finally:
@@ -410,14 +414,36 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
         try:
             ws = _AdminWorkspace(tender) if admin else Workspace(connect, user_id, tender)
 
-            def get_result() -> dict:
+            def get_result(parts=()) -> dict:
+                """The stored analysis, reading only the parts this request needs and lacks."""
                 a = store.get_analysis(owner, tid)
                 res = (a or {}).get("result") or {}
-                if a and a.get("status") == "completed" and res and \
-                        res.get("pipeline_version", 1) >= agent.PIPELINE_VERSION:
+                current = bool(a and a.get("status") == "completed" and res and
+                               res.get("pipeline_version", 1) >= agent.PIPELINE_VERSION)
+                have = agent.parts_of(res) if current else set()
+                # Criteria read by the basic reader (before an API key was set, or when Claude
+                # failed) are read again by Claude: the pages a user named, else Claude finds them.
+                if current and "criteria" in parts and "criteria" in have and \
+                        (res.get("criteria") or {}).get("source") != "ai" and make_llm(lambda m: None).available:
+                    named = [c for c in res.get("criteria_pages", []) if c.get("by") == "user"]
+                    if named:
+                        progress("Reading the qualification criteria with Claude…")
+                        c0 = named[0]
+                        _name, crit = pages.criteria(c0.get("file", ""), int(c0["start_page"]), int(c0["end_page"]))
+                        if crit.get("source") == "ai":
+                            res = dict(res, criteria=crit, compliance=agent.compliance.check(crit, store.get_company_profile(owner)))
+                            store.save_analysis(owner, tid, status="completed", result=res, error="")
+                    else:
+                        have = have - {"criteria"}
+                        res = dict(res, parts=sorted(have))
+                missing = [p for p in agent.PARTS if p in set(parts) - have]
+                if current and not missing:
                     return res
-                progress("Reading the tender documents (the first time takes a minute)…")
-                return analyse(owner, tender, res.get("overrides") or {}, lambda m: progress(m))
+                what = " and ".join({"criteria": "qualification criteria", "forms": "tender forms"}[p] for p in missing)
+                progress(f"Reading the {what}…" if current and what else
+                         f"Reading the tender ({what or 'sections'})…")
+                return analyse(owner, tender, res.get("overrides") or {}, lambda m: progress(m),
+                               parts=missing if current else list(parts), previous=res if current else None)
 
             class Pages:
                 """The tender's files, copied once per turn for page-level requests."""
@@ -815,5 +841,12 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
             raise HTTPException(409, detail={"reason": "busy", "message": "Wait for the agent to finish."})
         store.save_chat("admin", tender_db_id, messages=[], status="idle", progress="")
         return chat_state("admin", tender_db_id)
+
+    # Tender Screener ("Tenders for you"): routes for its service, the apps and the console.
+    from . import screener_routes
+
+    screener_routes.register(client, admin, core=core, client_api=client_api, bid_store=store, connect=connect,
+                             setting=setting, make_llm=make_llm, materialize=materialize, account=account,
+                             owner_of=owner_of)
 
     return client, admin
