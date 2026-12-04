@@ -9,3 +9,22 @@
 2026-12-04 14:27  DEPLOYED from the Mac mini with deploy/oci/deploy-backend.sh --with-compose (full rebuild): the incorporated Bid Agent + Tender Screener code, and the pre-bid reminder change from 2026-11-24 13:30 (it was still undeployed). VM *.py matched HEAD before the deploy. New compose service 'screener' built and running; SCREENER_KEY created on the VM through POST /admin/bid-agent/screener/key and written to deploy/oci/.env without printing it (backup .env.bak-20261204). Checked: health OK; /admin/bid-agent/screener key_set true, online true, switch OFF; prebid_push_sent table present. API_CHANGES sections 9 and 10 marked LIVE.
 ----
 2026-12-04 16:04  DEPLOYED e71fa8f (pre-bid reminders + Tender Screener) again from the Mac mini on request (deploy-backend.sh, full rebuild). VM files matched the repo before; health OK; screener service up; /admin/bid-agent/screener answers 401 without a key (route live).
+----
+14:26 — Request: copy the Tender Screener console changes into the desktop app, without merging branches.
+Files backed up (pre-change) and change:
+ - BidManagerControl.jsx : console part of commit cbb652e (branch feat/bid-agent) pasted in verbatim, no git merge/cherry-pick: the Screener block (WT_LABEL/tiers/turnover helpers, ScreenerPanel, ScreenerProviders, ScreenerRulebook, ScreenerTraining, ScreenerKeywords, ScreenerRecent) before the Bid Agent provider constants, NAV entry TSR "Tender Screener", Body screener: ScreenerPanel. The 2026-11-07 Bid Agent provider/model dropdowns are kept.
+Not copied: Screener server/service code (server/bid_agent/screener_*.py, openai_compat.py, Tender Screener/ service) — server session; Client UI / Bidwise pages.
+Status: done 2026-12-04. vite build OK; block verified identical to cbb652e (438 lines). Production has no Screener routes yet (/admin/bid-agent/screener 404), so the tab shows its "server does not have the Tender Screener yet" card until the server is deployed.
+
+----
+15:56 — Request: merge the Bid Agent and the Tender Screener into one tab, "Tender AI", and merge their functions ("the agent uses the screener, shows me tenders of my interest and does the further work").
+Files backed up (pre-change, same 2026-12-04 copy) and change:
+ - BidManagerControl.jsx : BID + TSR menu entries replaced by TAI "Tender AI" (TenderAIPanel). Sub-tabs: Overview (agent summary + screener service/switch/run/key), AI providers (agent model card + screening models), Training (agent instructions/learned + rulebook + training set + keywords), Tenders for you (screener results with an "Ask the agent" button per tender), Employers & forms, Try the agent. BidAgentPanel/ScreenerPanel split into useBidAgent/useScreener hooks + AgentAccessCard/AgentTraining/AgentEmployersForms/ScreenerStatus; all API calls unchanged. BidAgentConsoleChat gained initialTenderId/bare props; ScreenerRecent gained onAsk. Each half shows its own "not on this server yet" card if the server lacks it.
+Status: console done 2026-12-04, vite build OK; not checked in a running console.
+
+SERVER REQUEST (not done — the OCI Server Manager session was not running, message not delivered). For whichever session owns server/:
+ 1. The Screener exists only on origin/feat/bid-agent (16927da, 3411961, cbb652e, e481c80), split from feat/mobile-app on 2026-11-05; that branch lacks bid_agent/providers.py, the 2026-11-24 value-range/site_order changes and test_download_integrity.py. User said do not merge branches: bring the Screener server/service code over by copying, keeping the November work.
+ 2. One system: the agent provider setup/keys (anthropic/gemini/openai) usable by the Screener, free providers stay its cheap chain; Screener "for you" results feed the agent (bid pack + chat from a screened tender; optional auto-prepare for eligible tenders, off by default); agent instructions/learnings and the rulebook inform each other.
+ 3. Console contract wanted: one combined status call, "start the agent on this screened tender", and any unified AI config shape.
+ 4. API_CHANGES.md per app: Client UI and Bidwise "Tenders for you" become the agent entry point.
+

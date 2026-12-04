@@ -3571,8 +3571,10 @@ function DbPanel({ toast, env, base, adminKey, dbUrl, localScope }) {
    Routes: /admin/bid-agent/*. A 404 means the server doesn't have it yet. */
 /* Console chat with the Bid Agent on any tender (by its server row id), to test
    answers and training. It reads and answers only; saving is done in the apps. */
-function BidAgentConsoleChat({ base, adminKey, toast }) {
-  const [tid, setTid] = useState('');
+// initialTenderId opens that tender straight away (Tender AI → "Ask the agent");
+// bare drops the panel header when it sits inside another panel.
+function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, bare = false }) {
+  const [tid, setTid] = useState(initialTenderId ? String(initialTenderId) : '');
   const [active, setActive] = useState(0);
   const [chat, setChat] = useState({ messages: [], status: 'idle', progress: '', partial: '' });
   const [msg, setMsg] = useState('');
@@ -3593,6 +3595,11 @@ function BidAgentConsoleChat({ base, adminKey, toast }) {
     if (!id) return;
     try { await refresh(id); setActive(id); } catch (e) { toast(`Tender ${id}: ${e.message}`); }
   };
+  useEffect(() => {
+    if (!initialTenderId) return;
+    setTid(String(initialTenderId));
+    refresh(initialTenderId).then(() => setActive(initialTenderId)).catch((e) => toast(`Tender ${initialTenderId}: ${e.message}`));
+  }, [initialTenderId, refresh, toast]);
   const send = async () => {
     if (!msg.trim() || !active) return;
     setBusy(true);
@@ -3602,8 +3609,7 @@ function BidAgentConsoleChat({ base, adminKey, toast }) {
     try { setChat(await apiFetch(base, path(active), { method: 'DELETE', adminKey })); } catch (e) { toast(`Failed: ${e.message}`); }
   };
   const working = chat.status === 'working';
-  return (
-    <Panel code="ASK" title="Try the agent" note="Chat on any tender to test answers and instructions (read only)">
+  const body = (
       <Card>
         <div className="flex flex-wrap items-end gap-2">
           <Field label="Tender row id" stacked><TextIn value={tid} onChange={setTid} placeholder="e.g. 501" w={120} /></Field>
@@ -3632,8 +3638,9 @@ function BidAgentConsoleChat({ base, adminKey, toast }) {
           </div>
         )}
       </Card>
-    </Panel>
   );
+  if (bare) return body;
+  return <Panel code="ASK" title="Try the agent" note="Chat on any tender to test answers and instructions (read only)">{body}</Panel>;
 }
 
 /* Tender Screener ("Tenders for you"): a separate service next to the backend that
@@ -3657,8 +3664,9 @@ const ago = (ts) => {
   return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
 };
 
-function ScreenerPanel({ toast, base, adminKey }) {
-  const [tab, setTab] = useState('status');
+// Tender Screener state for the Tender AI tab: config + stats, the 404 "not installed" flag,
+// and a busy-guarded action helper. Polls every 30 s while `poll` is on.
+function useScreener(base, adminKey, toast, poll) {
   const [cfg, setCfg] = useState(null);
   const [stats, setStats] = useState(null);
   const [err, setErr] = useState('');
@@ -3678,75 +3686,51 @@ function ScreenerPanel({ toast, base, adminKey }) {
     }
   }, [call]);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { const t = setInterval(() => { if (tab === 'status') load(); }, 30000); return () => clearInterval(t); }, [load, tab]);
+  useEffect(() => { if (!poll) return undefined; const t = setInterval(load, 30000); return () => clearInterval(t); }, [load, poll]);
 
   const act = async (label, fn, done) => {
     setBusy(label);
     try { const r = await fn(); if (done) toast(done); return r; } catch (e) { toast(`${label} failed: ${e.message}`); return null; } finally { setBusy(''); }
   };
+  return { cfg, setCfg, stats, err, missing, busy, newKey, setNewKey, call, load, act };
+}
 
-  if (missing) {
-    return <Panel code="TSR" title="Tender Screener"><Card><Empty icon={Filter} title="This server doesn't have the Tender Screener yet. Install the latest bid_agent and deploy." action={<Btn icon={RefreshCw} onClick={load}>Check again</Btn>} /></Card></Panel>;
-  }
-  if (!cfg) return <Panel code="TSR" title="Tender Screener"><Card><Empty icon={Loader2} title={err || 'Loading…'} /></Card></Panel>;
+function ScreenerMissing({ onRetry }) {
+  return <Card><Empty icon={Filter} title="This server doesn't have the Tender Screener yet. Install the latest bid_agent and deploy." action={<Btn icon={RefreshCw} onClick={onRetry}>Check again</Btn>} /></Card>;
+}
 
+function ScreenerStatus({ s, toast }) {
+  const { cfg, stats, busy, newKey, call, act, load, setCfg, setNewKey } = s;
   const hb = cfg.heartbeat || {};
-  const today = stats?.today || {};
-  const v = today.verdicts || {};
-  const tabs = [['status', 'Status'], ['providers', 'AI providers'], ['rulebook', 'Rulebook'], ['training', 'Training set'], ['keywords', 'Work-type keywords'], ['recent', 'Recent results']];
-
   return (
-    <>
-      <Panel code="TSR" title="Tender Screener" note="Picks 'Tenders for you' from the scraped data, per user"
-        right={<div className="flex items-center gap-3">
+    <Card>
+      <div className="flex items-center justify-between gap-3 mb-3">
+        <SubHead>Screener service</SubHead>
+        <div className="flex items-center gap-2">
           <span style={{ fontSize: 12.5, color: c.ink60 }}>{cfg.enabled ? 'On' : 'Off'}</span>
           <Toggle checked={!!cfg.enabled} disabled={!!busy} onChange={(on) => act('Switch', async () => setCfg(await call('', { method: 'PUT', body: { enabled: on } })), on ? 'Tender Screener switched on' : 'Tender Screener switched off')} />
-          <Btn icon={RefreshCw} size="sm" onClick={load}>Refresh</Btn>
-        </div>}>
-        {err && <Card style={{ marginBottom: 10 }}><span style={{ color: c.stamp, fontSize: 12.5 }}>{err}</span></Card>}
-        <StatStrip items={[
-          ['Service', cfg.online ? 'Running' : 'No contact', cfg.online ? c.seal : c.amber],
-          ['Screened today', today.tenders || 0, c.ink],
-          ['Eligible', v.eligible || 0, c.seal],
-          ['Borderline', v.borderline || 0, c.amber],
-          ['Check rules', v.check_rules || 0, c.ink60],
-        ]} note={`Last contact ${ago(hb.at)}`} />
-        <div className="flex flex-wrap gap-1 mb-3">
-          {tabs.map(([k, label]) => (
-            <button key={k} onClick={() => setTab(k)} style={{ fontFamily: mono, fontSize: 11.5, padding: '4px 10px', border: `1px solid ${tab === k ? c.indigo : c.rule}`, background: tab === k ? c.indigoSoft : c.card, color: tab === k ? c.indigo : c.ink60 }}>{label}</button>
-          ))}
         </div>
-        {tab === 'status' && (
-          <Card>
-            <SubHead>Service</SubHead>
-            <RegisterRow label="Switch" value={cfg.enabled ? 'on' : 'off'} tone={cfg.enabled ? c.seal : c.ink60} />
-            <RegisterRow label="Last contact" value={ago(hb.at)} tone={cfg.online ? c.seal : c.amber} />
-            <RegisterRow label="Last screening" value={ago(hb.last_run)} />
-            <RegisterRow label="AI answers (last run)" value={Object.entries(hb.ai || {}).map(([k, n]) => `${k} ${n}`).join(' · ') || 'keywords only'} />
-            <RegisterRow label="This week" value={`${stats?.week?.tenders || 0} tenders`} />
-            {hb.builder && <RegisterRow label="Rulebook builder" value={hb.builder.message || `${hb.builder.read || 0} read · ${hb.builder.proposed || 0} proposed`} />}
-            {(hb.errors || []).length > 0 && (
-              <div className="mt-3" style={{ fontSize: 11.5, color: c.stamp, fontFamily: mono }}>{hb.errors.slice(-5).map((e, i) => <div key={i}>{e}</div>)}</div>
-            )}
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Btn icon={Play} busy={busy === 'Run'} onClick={() => act('Run', () => call('/run-now', { method: 'POST' }), 'Runs within a minute')}>Run now</Btn>
-              <Btn icon={RotateCcw} busy={busy === 'Rescreen'} onClick={() => act('Rescreen', () => call('/rescreen', { method: 'POST' }), 'All open tenders will be screened again')}>Re-screen all open tenders</Btn>
-            </div>
-            <div className="mt-4"><SubHead>Screener key</SubHead></div>
-            <p style={{ fontSize: 12, color: c.ink60 }}>The service authenticates with this key. {cfg.key_set ? 'A key is set.' : 'No key yet.'} After creating one, put it in <Mono>deploy/oci/.env</Mono> as <Mono>SCREENER_KEY=…</Mono> and redeploy. Rotating it disconnects the service until the new key is deployed.</p>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <Btn icon={Key} busy={busy === 'Key'} onClick={() => { if (cfg.key_set && !window.confirm('Replace the screener key? The running service stops until the new key is deployed.')) return; act('Key', async () => { const r = await call('/key', { method: 'POST' }); setNewKey(r.key); load(); }); }}>{cfg.key_set ? 'Rotate key' : 'Create key'}</Btn>
-              {newKey && <><Mono style={{ fontSize: 11.5, background: c.paper, padding: '3px 6px', userSelect: 'all' }}>{newKey}</Mono><Btn icon={Copy} size="sm" onClick={() => { navigator.clipboard?.writeText(newKey); toast('Key copied'); }}>Copy</Btn></>}
-            </div>
-          </Card>
-        )}
-        {tab === 'providers' && <ScreenerProviders cfg={cfg} setCfg={setCfg} call={call} toast={toast} />}
-        {tab === 'rulebook' && <ScreenerRulebook call={call} toast={toast} workTypes={cfg.work_types} />}
-        {tab === 'training' && <ScreenerTraining call={call} toast={toast} base={base} adminKey={adminKey} workTypes={cfg.work_types} />}
-        {tab === 'keywords' && <ScreenerKeywords call={call} toast={toast} />}
-        {tab === 'recent' && <ScreenerRecent call={call} />}
-      </Panel>
-    </>
+      </div>
+      <RegisterRow label="Switch" value={cfg.enabled ? 'on' : 'off'} tone={cfg.enabled ? c.seal : c.ink60} />
+      <RegisterRow label="Last contact" value={ago(hb.at)} tone={cfg.online ? c.seal : c.amber} />
+      <RegisterRow label="Last screening" value={ago(hb.last_run)} />
+      <RegisterRow label="AI answers (last run)" value={Object.entries(hb.ai || {}).map(([k, n]) => `${k} ${n}`).join(' · ') || 'keywords only'} />
+      <RegisterRow label="This week" value={`${stats?.week?.tenders || 0} tenders`} />
+      {hb.builder && <RegisterRow label="Rulebook builder" value={hb.builder.message || `${hb.builder.read || 0} read · ${hb.builder.proposed || 0} proposed`} />}
+      {(hb.errors || []).length > 0 && (
+        <div className="mt-3" style={{ fontSize: 11.5, color: c.stamp, fontFamily: mono }}>{hb.errors.slice(-5).map((e, i) => <div key={i}>{e}</div>)}</div>
+      )}
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Btn icon={Play} busy={busy === 'Run'} onClick={() => act('Run', () => call('/run-now', { method: 'POST' }), 'Runs within a minute')}>Run now</Btn>
+        <Btn icon={RotateCcw} busy={busy === 'Rescreen'} onClick={() => act('Rescreen', () => call('/rescreen', { method: 'POST' }), 'All open tenders will be screened again')}>Re-screen all open tenders</Btn>
+      </div>
+      <div className="mt-4"><SubHead>Screener key</SubHead></div>
+      <p style={{ fontSize: 12, color: c.ink60 }}>The service authenticates with this key. {cfg.key_set ? 'A key is set.' : 'No key yet.'} After creating one, put it in <Mono>deploy/oci/.env</Mono> as <Mono>SCREENER_KEY=…</Mono> and redeploy. Rotating it disconnects the service until the new key is deployed.</p>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <Btn icon={Key} busy={busy === 'Key'} onClick={() => { if (cfg.key_set && !window.confirm('Replace the screener key? The running service stops until the new key is deployed.')) return; act('Key', async () => { const r = await call('/key', { method: 'POST' }); setNewKey(r.key); load(); }); }}>{cfg.key_set ? 'Rotate key' : 'Create key'}</Btn>
+        {newKey && <><Mono style={{ fontSize: 11.5, background: c.paper, padding: '3px 6px', userSelect: 'all' }}>{newKey}</Mono><Btn icon={Copy} size="sm" onClick={() => { navigator.clipboard?.writeText(newKey); toast('Key copied'); }}>Copy</Btn></>}
+      </div>
+    </Card>
   );
 }
 
@@ -4045,7 +4029,7 @@ function ScreenerKeywords({ call, toast }) {
   );
 }
 
-function ScreenerRecent({ call }) {
+function ScreenerRecent({ call, onAsk }) {
   const [items, setItems] = useState(null);
   useEffect(() => { call('/recent?limit=50').then((r) => setItems(r.items || [])).catch(() => setItems([])); }, [call]);
   const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
@@ -4055,7 +4039,7 @@ function ScreenerRecent({ call }) {
     <Card pad={false}>
       {!items.length ? <Empty icon={Filter} title="Nothing screened yet." /> : (
         <table className="w-full" style={{ borderCollapse: 'collapse' }}>
-          <thead><tr><th style={th}>Tender</th><th style={th}>Department</th><th style={th}>Value</th><th style={th}>Work type</th><th style={th}>Verdict</th><th style={th}>When</th></tr></thead>
+          <thead><tr><th style={th}>Tender</th><th style={th}>Department</th><th style={th}>Value</th><th style={th}>Work type</th><th style={th}>Verdict</th><th style={th}>When</th>{onAsk && <th style={th} />}</tr></thead>
           <tbody>
             {items.map((i) => (
               <tr key={i.tender_db_id}>
@@ -4065,6 +4049,7 @@ function ScreenerRecent({ call }) {
                 <td style={td}>{WT_LABEL[i.work_type] || i.work_type} <span style={{ fontSize: 10.5, color: c.ink40 }}>({i.source})</span></td>
                 <td style={td}><Mono>{i.verdict || '—'}</Mono></td>
                 <td style={td}>{ago(i.evaluated_at)}</td>
+                {onAsk && <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" icon={MessageSquare} onClick={() => onAsk(i.tender_db_id)}>Ask the agent</Btn></td>}
               </tr>
             ))}
           </tbody>
@@ -4073,7 +4058,6 @@ function ScreenerRecent({ call }) {
     </Card>
   );
 }
-
 
 // AI providers for the Bid Agent. The server lists the ones it can run in config.providers
 // (older servers: Claude only); the rest show as disabled.
@@ -4110,7 +4094,9 @@ function ModelPick({ value, onChange, models, placeholder, w = 220 }) {
   return <Select value={value} options={options} w={w} onChange={(v) => (v === MODEL_OTHER ? setTyping(true) : onChange(v))} />;
 }
 
-function BidAgentPanel({ toast, base, adminKey }) {
+// Bid Agent state for the Tender AI tab: config, employers, form templates, training, and
+// the AI access form (provider, key, models).
+function useBidAgent(base, adminKey, toast) {
   const [state, setState] = useState({ loading: true, missing: false, error: '', config: null, employers: [], forms: [] });
   const [keyIn, setKeyIn] = useState('');
   const [modelIn, setModelIn] = useState('');
@@ -4174,7 +4160,7 @@ function BidAgentPanel({ toast, base, adminKey }) {
       const config = await apiFetch(base, '/admin/bid-agent/config', { method: 'PUT', adminKey, body });
       setState((s) => ({ ...s, config }));
       setKeyIn('');
-      toast('Bid Agent settings saved');
+      toast('Agent settings saved');
     } catch (e) { toast(`Save failed: ${e.message}`); } finally { setSaving(false); }
   };
   const clearKey = async () => {
@@ -4204,15 +4190,31 @@ function BidAgentPanel({ toast, base, adminKey }) {
       load();
     } catch (e) { toast(`Failed: ${e.message}`); } finally { setBusyOrg(''); }
   };
+  return {
+    state, load, keyIn, setKeyIn, modelIn, setModelIn, chatModelIn, setChatModelIn, providerIn, setProviderIn,
+    models, loadModels, rulesIn, setRulesIn, learned, saving, orgFilter, setOrgFilter, busyOrg, save, clearKey, saveRules, forget,
+  };
+}
 
-  if (state.loading && !state.config) return <Panel code="BID" title="Bid Agent"><Card><Empty icon={Loader2} title="Loading…" /></Card></Panel>;
-  if (state.missing) {
-    return (
-      <Panel code="BID" title="Bid Agent" note="Bid packs: criteria checks and bidding forms for client apps">
-        <Card><Empty icon={Sparkles} title="This server doesn't have the Bid Agent yet. Install it with bid_agent_server/install.py and deploy." action={<Btn icon={RefreshCw} onClick={load}>Check again</Btn>} /></Card>
-      </Panel>
-    );
-  }
+function AgentMissing({ onRetry }) {
+  return <Card><Empty icon={Sparkles} title="This server doesn't have the Bid Agent yet. Install it with bid_agent_server/install.py and deploy." action={<Btn icon={RefreshCw} onClick={onRetry}>Check again</Btn>} /></Card>;
+}
+
+// Heading for a block inside a Tender AI sub-tab.
+function TaiHead({ title, note, right }) {
+  return (
+    <div className="flex items-end justify-between gap-3 mt-5 mb-2">
+      <div className="flex items-baseline gap-3 min-w-0">
+        <h3 style={{ fontFamily: cond, fontWeight: 700, fontSize: 16, color: c.ink }}>{title}</h3>
+        {note && <span className="truncate" style={{ fontSize: 12, color: c.ink60 }}>{note}</span>}
+      </div>
+      {right}
+    </div>
+  );
+}
+
+function AgentAccessCard({ a }) {
+  const { state, keyIn, setKeyIn, modelIn, setModelIn, chatModelIn, setChatModelIn, providerIn, setProviderIn, models, loadModels, saving, save, clearKey } = a;
   const cfg = state.config || {};
   const activeProvider = cfg.provider || 'anthropic';
   const supported = cfg.providers || ['anthropic'];
@@ -4228,131 +4230,223 @@ function BidAgentPanel({ toast, base, adminKey }) {
     setChatModelIn(v === activeProvider ? (cfg.chat_model || '') : '');
   };
   const fieldLabel = { fontSize: 13, color: c.ink, fontWeight: 500 };
+  return (
+    <Card>
+      <SubHead>AI access</SubHead>
+      <RegisterRow label="Provider" value={providerLabel(activeProvider)} />
+      <RegisterRow label="API key" value={keyState.set ? `${keyState.hint || 'set'}${keyState.source === 'env' ? ' (from environment)' : ''}` : 'not set: keyword reading only'} tone={keyState.set ? c.seal : c.amber} />
+      {providerIn === activeProvider && <RegisterRow label="Document model" value={cfg.model || cfg.default_model || '—'} />}
+      {providerIn === activeProvider && cfg.default_chat_model && <RegisterRow label="Chat model" value={cfg.chat_model || cfg.default_chat_model} />}
+      {/* Labels on row 1, controls on row 2: every control (inputs and buttons) is centred on the same line. */}
+      <div className="mt-3 overflow-x-auto">
+        <div style={{ display: 'grid', gridAutoFlow: 'column', gridTemplateRows: 'auto auto', justifyContent: 'start', alignItems: 'center', columnGap: 12, rowGap: 6 }}>
+          <span style={fieldLabel}>Provider</span>
+          <Select value={providerIn} w={180} onChange={pickProvider}
+            options={BID_AGENT_PROVIDERS.map((p) => ({ value: p.value, label: supported.includes(p.value) ? p.label : `${p.label} (server update pending)`, disabled: !supported.includes(p.value) }))} />
+          <span style={fieldLabel}>New API key</span>
+          <TextIn type="password" value={keyIn} onChange={setKeyIn} placeholder={providerMeta.keyHint} w={240} />
+          <span style={fieldLabel}>Document model (reads tenders){models.source === 'live' ? '' : ' · built-in list'}</span>
+          <ModelPick key={`doc-${providerIn}`} value={modelIn} onChange={setModelIn} models={models.provider === providerIn ? models.list : []} placeholder={providerIn === activeProvider ? cfg.default_model : ''} />
+          {cfg.default_chat_model && <span style={fieldLabel}>Chat model (answers)</span>}
+          {cfg.default_chat_model && <ModelPick key={`chat-${providerIn}`} value={chatModelIn} onChange={setChatModelIn} models={models.provider === providerIn ? models.list : []} placeholder={providerIn === activeProvider ? cfg.default_chat_model : ''} />}
+          <span />
+          <div className="flex items-center gap-2">
+            <Btn variant="primary" icon={Check} onClick={save} busy={saving}>Save</Btn>
+            {keyState.source === 'settings' && <Btn variant="danger" icon={Trash2} onClick={clearKey} disabled={saving}>Remove key</Btn>}
+            {keyIn.trim() && <Btn variant="ghost" icon={RefreshCw} onClick={() => loadModels(providerIn, keyIn.trim())}>List models for this key</Btn>}
+          </div>
+        </div>
+      </div>
+      <p className="mt-3" style={{ fontSize: 11.5, color: c.ink60 }}>The key is stored in app settings and never sent back to this console or to client apps.</p>
+    </Card>
+  );
+}
+
+function AgentTraining({ a }) {
+  const { rulesIn, setRulesIn, learned, saving, saveRules } = a;
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
+  return (
+    <>
+      <Card>
+        <SubHead>Global instructions</SubHead>
+        <p style={{ fontSize: 11.5, color: c.ink60, marginBottom: 6 }}>Apply to every organisation, before their own instructions. Keep them short.</p>
+        <textarea value={rulesIn} onChange={(e) => setRulesIn(e.target.value)} rows={5} placeholder="One instruction per line"
+          style={{ width: '100%', fontFamily: mono, fontSize: 12.5, padding: '6px 8px', color: c.ink, background: c.card, border: `1px solid ${c.rule}`, outline: 'none' }} />
+        <div className="mt-2"><Btn variant="primary" icon={Check} onClick={saveRules} busy={saving}>Save instructions</Btn></div>
+      </Card>
+      <Card pad={false} style={{ marginTop: 12 }}>
+        {!learned.length ? <Empty icon={Sparkles} title="Nothing learned yet. Users teach the agent by saying “remember …” in a chat." /> : (
+          <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+            <thead><tr><th style={th}>Learned</th><th style={th}>Owner</th><th style={th}>Employer</th><th style={th}>State</th></tr></thead>
+            <tbody>
+              {learned.map((l) => (
+                <tr key={l.id}>
+                  <td style={td}>{l.text}</td>
+                  <td style={td}><Mono>{l.owner}</Mono></td>
+                  <td style={{ ...td, color: c.ink60 }}>{l.employer_key || 'all'}</td>
+                  <td style={td}><Mono style={{ color: l.active ? c.seal : c.ink40 }}>{l.active ? 'active' : 'paused'}</Mono></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </>
+  );
+}
+
+function AgentEmployersForms({ a }) {
+  const { state, orgFilter, setOrgFilter, busyOrg, forget } = a;
   const forms = orgFilter ? state.forms.filter((f) => f.org_key === orgFilter) : state.forms;
   const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
   const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'top' };
-
   return (
     <>
-      <Panel code="BID" title="Bid Agent" note="Bid packs: criteria checks and bidding forms for client apps"
-        right={<Btn icon={RefreshCw} size="sm" onClick={load} busy={state.loading}>Refresh</Btn>}>
-        {state.error && <Card style={{ marginBottom: 12 }}><span style={{ color: c.stamp, fontSize: 12.5 }}>{state.error}</span></Card>}
-        <StatStrip items={[
-          ['AI reading', cfg.api_key_set ? 'On' : 'Off', cfg.api_key_set ? c.seal : c.amber],
-          ['Employers learned', state.employers.length, c.ink],
-          ['Form templates', state.forms.length, c.ink],
-          ['Template reuses', state.forms.reduce((n, f) => n + Math.max(0, (f.use_count || 1) - 1), 0), c.ink],
-        ]} />
-        <Card style={{ marginTop: 12 }}>
-          <SubHead>AI access</SubHead>
-          <RegisterRow label="Provider" value={providerLabel(activeProvider)} />
-          <RegisterRow label="API key" value={keyState.set ? `${keyState.hint || 'set'}${keyState.source === 'env' ? ' (from environment)' : ''}` : 'not set: keyword reading only'} tone={keyState.set ? c.seal : c.amber} />
-          {providerIn === activeProvider && <RegisterRow label="Document model" value={cfg.model || cfg.default_model || '—'} />}
-          {providerIn === activeProvider && cfg.default_chat_model && <RegisterRow label="Chat model" value={cfg.chat_model || cfg.default_chat_model} />}
-          {/* Labels on row 1, controls on row 2: every control (inputs and buttons) is centred on the same line. */}
-          <div className="mt-3 overflow-x-auto">
-            <div style={{ display: 'grid', gridAutoFlow: 'column', gridTemplateRows: 'auto auto', justifyContent: 'start', alignItems: 'center', columnGap: 12, rowGap: 6 }}>
-              <span style={fieldLabel}>Provider</span>
-              <Select value={providerIn} w={180} onChange={pickProvider}
-                options={BID_AGENT_PROVIDERS.map((p) => ({ value: p.value, label: supported.includes(p.value) ? p.label : `${p.label} (server update pending)`, disabled: !supported.includes(p.value) }))} />
-              <span style={fieldLabel}>New API key</span>
-              <TextIn type="password" value={keyIn} onChange={setKeyIn} placeholder={providerMeta.keyHint} w={240} />
-              <span style={fieldLabel}>Document model (reads tenders){models.source === 'live' ? '' : ' · built-in list'}</span>
-              <ModelPick key={`doc-${providerIn}`} value={modelIn} onChange={setModelIn} models={models.provider === providerIn ? models.list : []} placeholder={providerIn === activeProvider ? cfg.default_model : ''} />
-              {cfg.default_chat_model && <span style={fieldLabel}>Chat model (answers)</span>}
-              {cfg.default_chat_model && <ModelPick key={`chat-${providerIn}`} value={chatModelIn} onChange={setChatModelIn} models={models.provider === providerIn ? models.list : []} placeholder={providerIn === activeProvider ? cfg.default_chat_model : ''} />}
-              <span />
-              <div className="flex items-center gap-2">
-                <Btn variant="primary" icon={Check} onClick={save} busy={saving}>Save</Btn>
-                {keyState.source === 'settings' && <Btn variant="danger" icon={Trash2} onClick={clearKey} disabled={saving}>Remove key</Btn>}
-                {keyIn.trim() && <Btn variant="ghost" icon={RefreshCw} onClick={() => loadModels(providerIn, keyIn.trim())}>List models for this key</Btn>}
-              </div>
-            </div>
-          </div>
-          <p className="mt-3" style={{ fontSize: 11.5, color: c.ink60 }}>The key is stored in app settings and never sent back to this console or to client apps.</p>
-        </Card>
-      </Panel>
+      <TaiHead title="Employers learned" note="Section names and form codes remembered per tendering authority" />
+      <Card pad={false}>
+        {!state.employers.length ? <Empty icon={Sparkles} title="None yet. Employers appear after their first bid pack." /> : (
+          <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+            <thead><tr><th style={th}>Employer</th><th style={th}>Tenders</th><th style={th}>Section names</th><th style={th}>Forms</th><th style={th} /></tr></thead>
+            <tbody>
+              {state.employers.map((o) => (
+                <tr key={o.org_key}>
+                  <td style={td}><div style={{ fontWeight: 500 }}>{o.org_name || o.org_key}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{o.org_key}</Mono></td>
+                  <td style={td}><Mono>{o.tender_count}</Mono></td>
+                  <td style={{ ...td, fontSize: 11.5, color: c.ink60 }}>
+                    {Object.entries(o.aliases || {}).filter(([, v]) => v.length).map(([role, v]) => (
+                      <div key={role}><Mono style={{ color: c.indigo }}>{role}</Mono>: {v.join(' · ')}</div>
+                    ))}
+                  </td>
+                  <td style={td}>
+                    <button className="underline" style={{ fontSize: 12, color: c.indigo }} onClick={() => setOrgFilter(o.org_key)}>{(o.form_codes || []).length} forms</button>
+                  </td>
+                  <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" variant="danger" icon={Trash2} busy={busyOrg === o.org_key} onClick={() => forget(o.org_key)}>Forget</Btn></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
 
-      {cfg.default_chat_model && (
-        <Panel code="TRN" title="Training" note="Instructions every chat follows, and what users taught the agent">
-          <Card>
-            <SubHead>Global instructions</SubHead>
-            <p style={{ fontSize: 11.5, color: c.ink60, marginBottom: 6 }}>Apply to every organisation, before their own instructions. Keep them short.</p>
-            <textarea value={rulesIn} onChange={(e) => setRulesIn(e.target.value)} rows={5} placeholder="One instruction per line"
-              style={{ width: '100%', fontFamily: mono, fontSize: 12.5, padding: '6px 8px', color: c.ink, background: c.card, border: `1px solid ${c.rule}`, outline: 'none' }} />
-            <div className="mt-2"><Btn variant="primary" icon={Check} onClick={saveRules} busy={saving}>Save instructions</Btn></div>
-          </Card>
-          <Card pad={false} style={{ marginTop: 12 }}>
-            {!learned.length ? <Empty icon={Sparkles} title="Nothing learned yet. Users teach the agent by saying “remember …” in a chat." /> : (
-              <table className="w-full" style={{ borderCollapse: 'collapse' }}>
-                <thead><tr><th style={th}>Learned</th><th style={th}>Owner</th><th style={th}>Employer</th><th style={th}>State</th></tr></thead>
-                <tbody>
-                  {learned.map((l) => (
-                    <tr key={l.id}>
-                      <td style={td}>{l.text}</td>
-                      <td style={td}><Mono>{l.owner}</Mono></td>
-                      <td style={{ ...td, color: c.ink60 }}>{l.employer_key || 'all'}</td>
-                      <td style={td}><Mono style={{ color: l.active ? c.seal : c.ink40 }}>{l.active ? 'active' : 'paused'}</Mono></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </Card>
-        </Panel>
+      <TaiHead title="Form templates" note="Bidding forms converted once and reused while the employer's wording doesn't change"
+        right={<Select value={orgFilter} onChange={setOrgFilter} w={240} options={[{ value: '', label: 'All employers' }, ...state.employers.map((o) => ({ value: o.org_key, label: o.org_name || o.org_key }))]} />} />
+      <Card pad={false}>
+        {!forms.length ? <Empty icon={FileText} title="No form templates yet." /> : (
+          <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+            <thead><tr><th style={th}>Form</th><th style={th}>Title</th><th style={th}>Employer</th><th style={th}>Used</th><th style={th}>From file</th></tr></thead>
+            <tbody>
+              {forms.map((f, i) => (
+                <tr key={`${f.org_key}-${f.form_code}-${i}`}>
+                  <td style={td}><Mono>{f.form_code}</Mono></td>
+                  <td style={td}>{f.title}</td>
+                  <td style={{ ...td, color: c.ink60 }}>{f.org_key}</td>
+                  <td style={td}><Mono>{f.use_count}×</Mono></td>
+                  <td style={{ ...td, fontSize: 11.5, color: c.ink60 }}>{f.source_file}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </>
+  );
+}
+
+const TAI_TABS = [['overview', 'Overview'], ['providers', 'AI providers'], ['training', 'Training'], ['foryou', 'Tenders for you'], ['employers', 'Employers & forms'], ['ask', 'Try the agent']];
+
+/* Tender AI: the Bid Agent and the Tender Screener as one feature. The screener picks
+   "Tenders for you"; the agent reads those tenders, prepares bid packs and answers chats. */
+function TenderAIPanel({ toast, base, adminKey }) {
+  const [tab, setTab] = useState('overview');
+  const [askId, setAskId] = useState(0);
+  const a = useBidAgent(base, adminKey, toast);
+  const s = useScreener(base, adminKey, toast, tab === 'overview');
+  const cfg = a.state.config || {};
+  const sc = s.cfg;
+  const today = s.stats?.today || {};
+  const v = today.verdicts || {};
+
+  // Each half degrades on its own: a server without one of them still shows the other.
+  const agentGate = (node) => (a.state.missing ? <AgentMissing onRetry={a.load} />
+    : !a.state.config ? <Card><Empty icon={Loader2} title={a.state.error || 'Loading…'} /></Card> : node);
+  const screenerGate = (node) => (s.missing ? <ScreenerMissing onRetry={s.load} />
+    : !sc ? <Card><Empty icon={Loader2} title={s.err || 'Loading…'} /></Card> : node);
+  const askAgent = (id) => { setAskId(Number(id) || 0); setTab('ask'); };
+  const screenerValue = sc ? (sc.enabled ? (sc.online ? 'Running' : 'No contact') : 'Off') : s.missing ? 'Not installed' : '—';
+  const screenerTone = sc?.enabled && sc?.online ? c.seal : c.amber;
+
+  return (
+    <Panel code="TAI" title="Tender AI" note="Screens tenders for each user, then reads them and prepares bid packs"
+      right={<Btn icon={RefreshCw} size="sm" onClick={() => { a.load(); s.load(); }} busy={a.state.loading}>Refresh</Btn>}>
+      {a.state.error && !a.state.missing && a.state.config && <Card style={{ marginBottom: 10 }}><span style={{ color: c.stamp, fontSize: 12.5 }}>{a.state.error}</span></Card>}
+      {s.err && !s.missing && sc && <Card style={{ marginBottom: 10 }}><span style={{ color: c.stamp, fontSize: 12.5 }}>{s.err}</span></Card>}
+      <StatStrip items={[
+        ['AI reading', a.state.config ? (cfg.api_key_set ? 'On' : 'Off') : '—', cfg.api_key_set ? c.seal : c.amber],
+        ['Screener', screenerValue, screenerTone],
+        ['Screened today', today.tenders || 0, c.ink],
+        ['Eligible', v.eligible || 0, c.seal],
+        ['Borderline', v.borderline || 0, c.amber],
+        ['Employers learned', a.state.employers.length, c.ink],
+      ]} note={sc ? `Screener last contact ${ago(sc.heartbeat?.at)}` : undefined} />
+      <div className="flex flex-wrap gap-1 mb-3">
+        {TAI_TABS.map(([k, label]) => (
+          <button key={k} onClick={() => setTab(k)} style={{ fontFamily: mono, fontSize: 11.5, padding: '4px 10px', border: `1px solid ${tab === k ? c.indigo : c.rule}`, background: tab === k ? c.indigoSoft : c.card, color: tab === k ? c.indigo : c.ink60 }}>{label}</button>
+        ))}
+      </div>
+
+      {tab === 'overview' && (
+        <>
+          {agentGate(
+            <Card>
+              <SubHead>Agent</SubHead>
+              <RegisterRow label="Provider" value={(BID_AGENT_PROVIDERS.find((p) => p.value === (cfg.provider || 'anthropic')) || {}).label || cfg.provider} />
+              <RegisterRow label="API key" value={cfg.api_key_set ? (cfg.api_key_hint || 'set') : 'not set: keyword reading only'} tone={cfg.api_key_set ? c.seal : c.amber} />
+              <RegisterRow label="Document model" value={cfg.model || cfg.default_model || '—'} />
+              {cfg.default_chat_model && <RegisterRow label="Chat model" value={cfg.chat_model || cfg.default_chat_model} />}
+              <RegisterRow label="Form templates" value={`${a.state.forms.length} (${a.state.forms.reduce((n, f) => n + Math.max(0, (f.use_count || 1) - 1), 0)} reuses)`} />
+            </Card>,
+          )}
+          <div style={{ height: 12 }} />
+          {screenerGate(<ScreenerStatus s={s} toast={toast} />)}
+        </>
       )}
 
-      {cfg.default_chat_model && <BidAgentConsoleChat base={base} adminKey={adminKey} toast={toast} />}
+      {tab === 'providers' && (
+        <>
+          <TaiHead title="Agent model" note="Reads tender documents, prepares bid packs and answers chats" />
+          {agentGate(<AgentAccessCard a={a} />)}
+          <TaiHead title="Screening models" note="Pick 'Tenders for you'; free models tried in order, then keywords" />
+          {screenerGate(<ScreenerProviders cfg={sc} setCfg={s.setCfg} call={s.call} toast={toast} />)}
+        </>
+      )}
 
-      <Panel code="EMP" title="Employers learned" note="Section names and form codes remembered per tendering authority">
-        <Card pad={false}>
-          {!state.employers.length ? <Empty icon={Sparkles} title="None yet. Employers appear after their first bid pack." /> : (
-            <table className="w-full" style={{ borderCollapse: 'collapse' }}>
-              <thead><tr><th style={th}>Employer</th><th style={th}>Tenders</th><th style={th}>Section names</th><th style={th}>Forms</th><th style={th} /></tr></thead>
-              <tbody>
-                {state.employers.map((o) => (
-                  <tr key={o.org_key}>
-                    <td style={td}><div style={{ fontWeight: 500 }}>{o.org_name || o.org_key}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{o.org_key}</Mono></td>
-                    <td style={td}><Mono>{o.tender_count}</Mono></td>
-                    <td style={{ ...td, fontSize: 11.5, color: c.ink60 }}>
-                      {Object.entries(o.aliases || {}).filter(([, v]) => v.length).map(([role, v]) => (
-                        <div key={role}><Mono style={{ color: c.indigo }}>{role}</Mono>: {v.join(' · ')}</div>
-                      ))}
-                    </td>
-                    <td style={td}>
-                      <button className="underline" style={{ fontSize: 12, color: c.indigo }} onClick={() => setOrgFilter(o.org_key)}>{(o.form_codes || []).length} forms</button>
-                    </td>
-                    <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" variant="danger" icon={Trash2} busy={busyOrg === o.org_key} onClick={() => forget(o.org_key)}>Forget</Btn></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </Card>
-      </Panel>
+      {tab === 'training' && (
+        <>
+          <TaiHead title="Agent instructions" note="Every chat follows these; users teach the agent by saying “remember …”" />
+          {agentGate(cfg.default_chat_model ? <AgentTraining a={a} /> : <Card><Empty icon={Sparkles} title="This server's Bid Agent has no training yet. Update and deploy the server." /></Card>)}
+          <TaiHead title="Screening rulebook" note="Eligibility rules learned from the training set; approve, edit or reject" />
+          {screenerGate(<ScreenerRulebook call={s.call} toast={toast} workTypes={sc?.work_types} />)}
+          <TaiHead title="Training set" note="Tenders the rulebook is built from" />
+          {screenerGate(<ScreenerTraining call={s.call} toast={toast} base={base} adminKey={adminKey} workTypes={sc?.work_types} />)}
+          <TaiHead title="Work-type keywords" note="Used when no AI model answers" />
+          {screenerGate(<ScreenerKeywords call={s.call} toast={toast} />)}
+        </>
+      )}
 
-      <Panel code="TPL" title="Form templates" note="Bidding forms converted once and reused while the employer's wording doesn't change"
-        right={<Select value={orgFilter} onChange={setOrgFilter} w={240} options={[{ value: '', label: 'All employers' }, ...state.employers.map((o) => ({ value: o.org_key, label: o.org_name || o.org_key }))]} />}>
-        <Card pad={false}>
-          {!forms.length ? <Empty icon={FileText} title="No form templates yet." /> : (
-            <table className="w-full" style={{ borderCollapse: 'collapse' }}>
-              <thead><tr><th style={th}>Form</th><th style={th}>Title</th><th style={th}>Employer</th><th style={th}>Used</th><th style={th}>From file</th></tr></thead>
-              <tbody>
-                {forms.map((f, i) => (
-                  <tr key={`${f.org_key}-${f.form_code}-${i}`}>
-                    <td style={td}><Mono>{f.form_code}</Mono></td>
-                    <td style={td}>{f.title}</td>
-                    <td style={{ ...td, color: c.ink60 }}>{f.org_key}</td>
-                    <td style={td}><Mono>{f.use_count}×</Mono></td>
-                    <td style={{ ...td, fontSize: 11.5, color: c.ink60 }}>{f.source_file}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </Card>
-      </Panel>
-    </>
+      {tab === 'foryou' && (
+        <>
+          <TaiHead title="Tenders for you" note="Latest screening verdicts; ask the agent about any of them" />
+          {screenerGate(<ScreenerRecent call={s.call} onAsk={a.state.config?.default_chat_model ? askAgent : undefined} />)}
+        </>
+      )}
+
+      {tab === 'employers' && agentGate(<AgentEmployersForms a={a} />)}
+
+      {tab === 'ask' && agentGate(cfg.default_chat_model
+        ? <BidAgentConsoleChat base={base} adminKey={adminKey} toast={toast} initialTenderId={askId} bare />
+        : <Card><Empty icon={Sparkles} title="This server's Bid Agent has no chat yet. Update and deploy the server." /></Card>)}
+    </Panel>
   );
 }
 
@@ -4364,8 +4458,7 @@ const NAV = [
   { code: 'JOB', key: 'jobs',    label: 'Jobs',     icon: Layers },
   { code: 'CAP', key: 'captcha', label: 'Captchas', icon: Eye, badge: true },
   { code: 'USR', key: 'users',   label: 'Users',    icon: Users },
-  { code: 'BID', key: 'bidagent', label: 'Bid Agent', icon: Sparkles },
-  { code: 'TSR', key: 'screener', label: 'Tender Screener', icon: Filter },
+  { code: 'TAI', key: 'tenderai', label: 'Tender AI', icon: Sparkles },
   { code: 'FS',  key: 'storage', label: 'Files',    icon: Folder },
   { code: 'LOG', key: 'logs',    label: 'Logs',     icon: Terminal },
   { code: 'DB',  key: 'db',      label: 'Database', icon: Database },
@@ -4474,7 +4567,7 @@ export default function BidManagerControl() {
   }, [bases, env, keyVal]);
   const toast = useCallback((m) => { setToastMsg(m); setTimeout(() => setToastMsg(null), 2600); }, []);
 
-  const Body = { server: ServerPanel, config: ConfigPanel, scraper: ScraperPanel, archive: ArchivePanel, jobs: JobsPanel, captcha: CaptchaPanel, users: UsersPanel, bidagent: BidAgentPanel, screener: ScreenerPanel, storage: StoragePanel, logs: LogsPanel, db: DbPanel }[tab];
+  const Body = { server: ServerPanel, config: ConfigPanel, scraper: ScraperPanel, archive: ArchivePanel, jobs: JobsPanel, captcha: CaptchaPanel, users: UsersPanel, tenderai: TenderAIPanel, storage: StoragePanel, logs: LogsPanel, db: DbPanel }[tab];
 
   return (
     <div style={{ background: c.paper, minHeight: '100vh', fontFamily: sans, color: c.ink }}>
