@@ -1631,6 +1631,18 @@ def _init_db_schema(conn):
         PRIMARY KEY (kind, ref_id)
     )''')
     c.execute("CREATE INDEX IF NOT EXISTS idx_push_handled_events_at ON push_handled_events(handled_at)")
+    # prebid_push_sent: the pre-bid meeting reminders each device has had, one
+    # row per (device, portal tender id, lead minutes, meeting time). A moved
+    # meeting has a new meeting_at, so it is reminded again.
+    c.execute('''CREATE TABLE IF NOT EXISTS prebid_push_sent (
+        device_id INTEGER NOT NULL,
+        tender_key TEXT NOT NULL,
+        lead_minutes INTEGER NOT NULL,
+        meeting_at INTEGER NOT NULL,
+        sent_at REAL NOT NULL,
+        PRIMARY KEY (device_id, tender_key, lead_minutes, meeting_at)
+    )''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_prebid_push_sent_meeting ON prebid_push_sent(meeting_at)")
     # The pass reads the recent rows of each every 30 s.
     c.execute("CREATE INDEX IF NOT EXISTS idx_tenders_first_seen_at ON tenders(first_seen_at)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_tender_history_scraped_at ON tender_history(scraped_at)")

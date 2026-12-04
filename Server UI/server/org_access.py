@@ -44,7 +44,13 @@ SECTION_DEFAULTS = {
     "active": True, "archived": True, "bookmarks": True, "projects": True, "portal_search": False,
 }
 SECTION_KEYS = {
-    "bookmarks": ("bookmarkTenderIds", "bookmarks", "bookmarkedOrgs", "bookmarkedOrgIds"),
+    # prebidReminderIds / prebidReminderOffIds: the tenders (portal tender ids)
+    # whose pre-bid meeting reminder is switched on / explicitly off. Shared
+    # like the bookmarks, so one member's switch applies to the whole org.
+    "bookmarks": (
+        "bookmarkTenderIds", "bookmarks", "bookmarkedOrgs", "bookmarkedOrgIds",
+        "prebidReminderIds", "prebidReminderOffIds",
+    ),
     "projects": ("projects", "checklist", "templates", "templateItems"),
 }
 SHARED_KEYS = frozenset(key for keys in SECTION_KEYS.values() for key in keys)

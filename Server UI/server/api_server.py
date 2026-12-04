@@ -20,6 +20,7 @@ import time
 import collections
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import datetime as _datetime_module  # unaffected by tests patching api_server.datetime
 from zoneinfo import ZoneInfo
 from typing import Any, Optional, List
 from contextlib import contextmanager
@@ -3337,6 +3338,106 @@ _CLOSING_REMINDER_WINDOW_START_HOUR = 10
 _CLOSING_REMINDER_WINDOW_END_HOUR = 21  # exclusive
 
 
+# Pre-bid meeting reminders: minutes before the meeting a user can pick.
+_PREBID_LEADS = (1440, 240, 120, 60)
+_PREBID_DEFAULT_LEADS = (1440, 120)
+
+
+def _prebid_leads(prefs: dict) -> list[int]:
+    """notificationPrefs.prebidLeads; absent = the default [1440, 120],
+    [] = no pre-bid pushes."""
+    raw = prefs.get("prebidLeads") if isinstance(prefs, dict) else None
+    if not isinstance(raw, list):
+        return sorted(_PREBID_DEFAULT_LEADS)
+    out = set()
+    for value in raw:
+        try:
+            lead = int(value)
+        except (TypeError, ValueError):
+            continue
+        if lead in _PREBID_LEADS:
+            out.add(lead)
+    return sorted(out)
+
+
+def _prebid_meeting_at(value) -> int | None:
+    """Pre-bid meeting time as epoch seconds (portal times are IST). A date
+    with no time of day (or NA) gives None: a reminder can't be on time."""
+    text = str(value or "")
+    if ":" not in text:
+        return None
+    parsed = core.ScraperBackend.parse_closing_datetime(text)
+    if not parsed:
+        return None
+    return int(parsed.replace(tzinfo=_IST).timestamp())
+
+
+def _prebid_reminder_tenders(conn, blob: dict) -> list[tuple[int, str, str, str]]:
+    """(db id, portal tender id, title, pre_bid_meeting_date) of the
+    non-archived tenders whose pre-bid reminder is on for this blob:
+    prebidReminderIds, plus (with prebidAutoBookmarked) every bookmarked
+    tender not in prebidReminderOffIds."""
+    prefs = blob.get("notificationPrefs") or {}
+    keys = client_api._coerce_tender_id_set(blob.get("prebidReminderIds"))
+    if isinstance(prefs, dict) and prefs.get("prebidAutoBookmarked"):
+        off = client_api._coerce_tender_id_set(blob.get("prebidReminderOffIds"))
+        keys |= client_api._blob_bookmark_tender_ids(conn, blob) - off
+    if not keys:
+        return []
+    rows_by_key = client_api._rows_for_tender_ids(conn, sorted(keys))
+    if not rows_by_key:
+        return []
+    key_by_row = {int(row_id): key for key, row_id in rows_by_key.items()}
+    placeholders = ",".join("?" for _ in key_by_row)
+    rows = conn.execute(
+        f"SELECT id, title, pre_bid_meeting_date FROM tenders "
+        f"WHERE id IN ({placeholders}) AND COALESCE(is_archived,0)=0",
+        tuple(sorted(key_by_row)),
+    ).fetchall()
+    return [
+        (int(row_id), key_by_row[int(row_id)], str(title or ""), str(meeting or ""))
+        for row_id, title, meeting in rows
+    ]
+
+
+def _prebid_due(meeting_at: int, leads: list[int], sent: set[int], now: float) -> tuple[int, list[int]] | None:
+    """The lead to push now and the leads to mark sent, or None. Only the
+    nearest (smallest) lead crossed is pushed; it and every larger one are
+    marked, so switching on 30 min before a meeting sends one push, not three."""
+    if now >= meeting_at:
+        return None
+    crossed = [lead for lead in leads if now >= meeting_at - lead * 60]
+    if not crossed:
+        return None
+    nearest = min(crossed)
+    if nearest in sent:
+        return None
+    return nearest, [lead for lead in leads if lead >= nearest]
+
+
+def _prebid_push_text(title: str, meeting_at: int, now: float) -> tuple[str, str]:
+    minutes = max(1, int((meeting_at - now) / 60 + 0.999))
+    if minutes < 60:
+        span = f"in {minutes} minute{'s' if minutes != 1 else ''}"
+    elif minutes < 23 * 60:
+        hours = int(minutes / 60 + 0.5)
+        span = f"in {hours} hour{'s' if hours != 1 else ''}"
+    else:
+        days = int(minutes / 1440 + 0.5)
+        span = f"in {days} day{'s' if days != 1 else ''}"
+    at = _datetime_module.datetime.fromtimestamp(meeting_at, _IST)
+    today = _datetime_module.datetime.fromtimestamp(now, _IST).date()
+    clock = at.strftime("%H:%M")
+    if at.date() == today:
+        when = clock
+    elif at.date() == today + _datetime_module.timedelta(days=1):
+        when = f"tomorrow {clock}"
+    else:
+        when = f"{at.day} {at.strftime('%b')} {clock}"
+    name = title or "Tender"
+    return "Pre-bid meeting", f"\u201c{name}\u201d pre-bid meeting {span} ({when})."
+
+
 def _tender_change_push_text(t: dict) -> tuple[str, str]:
     """title/body for one tenders_changed entry from
     client_api._compute_user_changes -- a tender can carry more than one
@@ -3408,6 +3509,10 @@ def _run_push_notification_pass() -> int:
                 for uid in {int(d[1]) for d in devices}
             }
             new_events, change_events = client_api._unhandled_push_events(conn, now)
+            # Reminders for meetings over a week ago are never needed again.
+            conn.execute("DELETE FROM prebid_push_sent WHERE meeting_at < ?", (int(now) - 7 * 86400,))
+            conn.commit()
+        prebid_cache: dict[int, list] = {}
         for (device_id, user_id, token, last_pushed_at, last_reminder_date, app, apns_env,
              pending_raw, created_at) in devices:
             blob = user_blobs.get(int(user_id)) or {}
@@ -3415,6 +3520,17 @@ def _run_push_notification_pass() -> int:
             org_on = bool(prefs.get("notifyOrgAlertsOn"))
             tender_on = bool(prefs.get("notifyTenderAlertsOn"))
             reminder_days = [d for d in (prefs.get("reminderDays") or []) if d in _CLOSING_REMINDER_DAYS]
+            prebid_leads = _prebid_leads(prefs)
+            if prebid_leads:
+                # Before the other kinds: it has no 10:00-21:00 window and
+                # must fire on time.
+                pushed, dead = _send_prebid_reminders(
+                    int(device_id), int(user_id), token, app, apns_env, blob, prebid_leads, now,
+                    prebid_cache,
+                )
+                sent += pushed
+                if dead:
+                    continue
             if not (org_on or tender_on or reminder_days):
                 continue
 
@@ -3557,6 +3673,62 @@ def _run_push_notification_pass() -> int:
             )
             conn.commit()
     return sent
+
+
+def _send_prebid_reminders(
+    device_id: int, user_id: int, token: str, app, apns_env, blob: dict,
+    leads: list[int], now: float, cache: dict,
+) -> tuple[int, bool]:
+    """Pushes this device's due pre-bid meeting reminders. Returns (sent,
+    token_dead). `cache` holds each user's reminder tenders for this pass."""
+    if user_id not in cache:
+        with get_db() as conn:
+            cache[user_id] = _prebid_reminder_tenders(conn, blob)
+    tenders = []
+    for row_id, key, title, meeting in cache[user_id]:
+        meeting_at = _prebid_meeting_at(meeting)
+        if meeting_at is not None and now < meeting_at <= now + max(leads) * 60:
+            tenders.append((row_id, key, title, meeting_at))
+    if not tenders:
+        return 0, False
+    sent = 0
+    for row_id, key, title, meeting_at in tenders:
+        with get_db() as conn:
+            done = {
+                int(r[0]) for r in conn.execute(
+                    "SELECT lead_minutes FROM prebid_push_sent "
+                    "WHERE device_id=? AND tender_key=? AND meeting_at=?",
+                    (device_id, key, meeting_at),
+                ).fetchall()
+            }
+        due = _prebid_due(meeting_at, leads, done, now)
+        if not due:
+            continue
+        _lead, mark = due
+        push_title, body = _prebid_push_text(title, meeting_at, now)
+        result = apns_push.send(
+            token, title=push_title, body=body,
+            thread_id="tender", extra={"tenderId": row_id},
+            badge=_bump_badge(token),
+            app=app, environment=apns_env,
+        )
+        if result.ok:
+            sent += 1
+            with get_db() as conn:
+                for lead in mark:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO prebid_push_sent "
+                        "(device_id, tender_key, lead_minutes, meeting_at, sent_at) VALUES (?,?,?,?,?)",
+                        (device_id, key, lead, meeting_at, now),
+                    )
+                conn.commit()
+        elif result.should_delete_token:
+            _append_live_log(f"Push notifications: dropping dead token ({result.error}).")
+            _delete_push_token(token)
+            return sent, True
+        else:
+            _append_live_log(f"Push notifications: pre-bid reminder failed ({result.error}).")
+    return sent, False
 
 
 def _delete_push_token(token: str) -> None:

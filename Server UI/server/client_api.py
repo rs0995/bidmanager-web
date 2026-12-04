@@ -681,7 +681,10 @@ def client_pull_sync(user_id: int = Depends(require_client_user)) -> dict[str, A
 # Tender bookmarks are stored as tender ids (bookmarkTenderIds); `bookmarks`
 # (row ids) is derived from them on every read/write, never merged itself.
 _SYNC_ID_SET_KEYS = ("bookmarkedOrgIds",)                     # integer ids
-_SYNC_NAME_SET_KEYS = ("bookmarkedOrgs", "bookmarkTenderIds")  # strings
+# Pre-bid reminder switches hold portal tender ids, canonicalised like
+# bookmarkTenderIds before they merge.
+_PREBID_REMINDER_KEYS = ("prebidReminderIds", "prebidReminderOffIds")
+_SYNC_NAME_SET_KEYS = ("bookmarkedOrgs", "bookmarkTenderIds") + _PREBID_REMINDER_KEYS  # strings
 _SYNC_ROW_KEYS = ("projects", "checklist")              # list[dict] keyed by "id"
 
 
@@ -760,6 +763,11 @@ def _merge_sync_blob(
         removed["bookmarkTenderIds"] = sorted(
             _tender_ids_for_rows(conn, _coerce_id_set(removed.get("bookmarks"))).values()
         )
+    for key in _PREBID_REMINDER_KEYS:
+        if key in incoming:
+            incoming[key] = sorted(_coerce_tender_id_set(incoming.get(key)))
+        if key in removed:
+            removed[key] = sorted(_coerce_tender_id_set(removed.get(key)))
     incoming.pop("bookmarks", None)
     merged = {k: v for k, v in stored.items()}
 
