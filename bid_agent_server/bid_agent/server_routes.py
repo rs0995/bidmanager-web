@@ -208,6 +208,20 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
                 continue
         return n
 
+    screener_store: list = []  # filled in by the Tender Screener's register() below
+
+    def library_llm(llm, tender: dict):
+        """The approved department library entry (profile + gold) as reference for any model."""
+        try:
+            from .openai_compat import LibraryLLM
+            from .store import employer_from_org_chain
+
+            employer = employer_from_org_chain(str(tender.get("org_chain") or ""))
+            entry = screener_store[0].approved_library(org_key_for(employer)) if screener_store and employer else None
+            return LibraryLLM(llm, entry) if entry else llm
+        except Exception:
+            return llm
+
     def analyse(owner: str, tender: dict, overrides: dict, log: Callable[[str], None],
                 parts=agent.PARTS, previous: Optional[dict] = None) -> dict:
         """Reads the tender's documents (only ``parts`` after the section map), merges the
@@ -219,8 +233,8 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
             if not n:
                 raise RuntimeError("No downloaded documents are available for this tender yet. Request the documents first.")
             profile = store.get_company_profile(owner)
-            result = agent.analyze_files(work, tender, store, make_llm(log), profile, log=log, overrides=overrides,
-                                         parts=parts)
+            result = agent.analyze_files(work, tender, store, library_llm(make_llm(log), tender), profile, log=log,
+                                         overrides=overrides, parts=parts)
             result = agent.merge_results(previous, result)
             store.save_analysis(owner, tender["id"], status="completed", result=result, error="")
             return result
@@ -859,6 +873,26 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
         with client_api._get_db() as conn:
             return dict(client_api._find_tender(conn, tid))
 
+    @admin.get("/tender-lookup")
+    def admin_bid_tender_lookup(tender_id: str = "") -> dict:
+        """Find tenders by their portal tender ID (exact, case/space-insensitive), so
+        the console's "Try the agent" can open a chat from the ID an operator knows."""
+        key = (tender_id or "").strip()
+        if not key:
+            raise HTTPException(400, "Enter a tender ID.")
+        with client_api._get_db() as conn:
+            rows = conn.execute(
+                "SELECT t.id, t.tender_id, t.title, t.org_chain, t.closing_date, COALESCE(w.name,'') "
+                "FROM tenders t LEFT JOIN websites w ON w.id=t.website_id "
+                "WHERE UPPER(TRIM(COALESCE(t.tender_id,'')))=UPPER(?) ORDER BY t.id DESC LIMIT 20",
+                (key,),
+            ).fetchall()
+        return {"items": [
+            {"id": int(r[0]), "tender_id": r[1] or "", "title": r[2] or "", "org_chain": r[3] or "",
+             "closing_date": r[4] or "", "website": r[5] or ""}
+            for r in rows
+        ]}
+
     @admin.get("/tenders/{tender_db_id}/chat")
     def admin_bid_chat(tender_db_id: int, since: int = 0) -> dict:
         admin_tender(tender_db_id)
@@ -878,8 +912,8 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
     # Tender Screener ("Tenders for you"): routes for its service, the apps and the console.
     from . import screener_routes
 
-    screener_routes.register(client, admin, core=core, client_api=client_api, bid_store=store, connect=connect,
-                             setting=setting, make_llm=make_llm, materialize=materialize, account=account,
-                             owner_of=owner_of)
+    screener_store.append(screener_routes.register(client, admin, core=core, client_api=client_api, bid_store=store,
+                                                   connect=connect, setting=setting, make_llm=make_llm,
+                                                   materialize=materialize, account=account, owner_of=owner_of))
 
     return client, admin

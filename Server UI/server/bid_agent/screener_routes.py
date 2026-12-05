@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from . import agent
 from . import ai_list
-from .openai_compat import CompatLLM, NotedLLM, ProviderError, chat
+from .openai_compat import CompatLLM, LibraryLLM, NotedLLM, ProviderError, chat
 from .screener_store import VERDICTS, WORK_TYPES, ScreenerStore
 from .store import employer_from_org_chain, org_key_for
 
@@ -113,6 +113,12 @@ class TrainingPatch(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=1000)
 
 
+class LibraryIn(BaseModel):
+    dept_name: Optional[str] = Field(default=None, max_length=300)
+    profile: Optional[str] = Field(default=None, max_length=20000)
+    gold: Optional[Any] = None
+
+
 class PrefsIn(BaseModel):
     filters: dict = Field(default_factory=dict)
     instructions: str = Field(default="", max_length=4000)
@@ -149,6 +155,89 @@ def parse_value_cr(text: Any) -> Optional[float]:
     if unit.startswith(("lakh", "lac", "l")):
         return round(n / 100, 4)
     return round(n / 1e7, 4) if n >= 1000 else None
+
+
+_VALUE_LABEL = re.compile(
+    r"(estimated\s+(?:project\s+)?(?:cost|value|amount)|estimate\s+cost|approx(?:imate|\.)?\s+(?:cost|value)|"
+    r"tender\s+value|value\s+of\s+(?:the\s+)?(?:work|contract|tender)|amount\s+put\s+to\s+tender|"
+    r"cost\s+of\s+(?:the\s+)?work|cost\s+put\s+to\s+tender|\becv\b)", re.I)
+_VALUE_SKIP = re.compile(r"tender\s+(?:document|form|fee)|processing\s+fee|\bemd\b|earnest", re.I)
+
+
+def value_from_text(text: str) -> Optional[float]:
+    """Tender value (₹ crore) stated in document text, e.g. 'Estimated cost: Rs. 45.20 Crore' or
+    'Estimated cost put to tender Rs.1,30,94,42,561/-'. The most frequent value found wins."""
+    found: list[float] = []
+    for m in _VALUE_LABEL.finditer(text or ""):
+        tail = text[m.end(): m.end() + 160]
+        if _VALUE_SKIP.search(tail[:40]):
+            continue
+        digit = re.search(r"\d", tail)
+        if not digit:
+            continue
+        # The value's own words only (stop at the next line break after the number starts).
+        chunk = tail[max(0, digit.start() - 12):]
+        chunk = re.split(r"\n\s*\n|\n(?=\s*[A-Za-z(]{3})", chunk, maxsplit=1)[0]
+        v = parse_value_cr(chunk)
+        if v and 0.01 <= v <= 100000:
+            found.append(v)
+    if not found:
+        return None
+    return max(found, key=lambda v: (found.count(v), -found.index(v)))
+
+
+def value_from_docs(folder: str, max_pages: int = 15) -> Optional[float]:
+    """The tender value from the first pages of the tender's files (uploads give no listing value)."""
+    from .docreader import list_tender_files, load_document
+
+    texts = []
+    for path in list_tender_files(folder):
+        try:
+            doc = load_document(path, with_tables=False, max_pages=max_pages)
+        except Exception:
+            continue
+        if doc.pages:
+            texts.append(doc.text_range(1, max_pages))
+    return value_from_text("\n\n".join(texts))
+
+
+PROFILE_SYSTEM = (
+    "You write a short layout profile of a government department's tender documents, to help another "
+    "model read the next tender from the same department. From the outline below, write at most 20 "
+    "short lines: which file is the master document, where the qualification criteria are (section, "
+    "clause, page range), the usual pattern of the criteria (similar works tiers, turnover, net worth, "
+    "bid capacity), and pitfalls (alternatives joined by OR, criteria that do not apply to enlisted "
+    "contractors, associate or consultant criteria kept apart, corrigenda). Describe layout and "
+    "patterns, not this tender's figures.")
+PROFILE_SCHEMA = {"type": "object", "properties": {"profile": {"type": "string"}}, "required": ["profile"],
+                  "additionalProperties": False}
+
+
+def profile_outline(res: dict, files: list[str]) -> str:
+    """What the reader learnt about this tender's layout, as plain text."""
+    lines = ["Files: " + "; ".join(files)]
+    for s in res.get("key_sections") or []:
+        if s.get("found"):
+            lines.append(f"{s['label']}: " + "; ".join(
+                f"{loc['file']} p{loc['start_page']}-{loc['end_page']}" for loc in s.get("locations", [])))
+    pages = res.get("criteria_pages") or []
+    if pages:
+        lines.append("Qualification criteria read from: " + "; ".join(
+            f"{p['file']} p{p['start_page']}-{p['end_page']}" for p in pages))
+    crit = (res.get("criteria") or {}).get("criteria") or []
+    if crit:
+        lines.append("Criteria found (subjects): " + "; ".join(
+            str(c.get("ref") or "") + " " + str(c.get("subject") or c.get("requirement") or "")[:80] for c in crit[:20]))
+    return "\n".join(lines)
+
+
+def gold_of(res: dict, value_cr: Optional[float], tender_ref: str) -> dict:
+    crit = res.get("criteria") or {}
+    keep = ("ref", "subject", "requirement", "metric", "threshold_inr_cr", "threshold_count", "period_years", "page")
+    return {"tender": tender_ref, "value_cr": value_cr,
+            "similar_work_definition": crit.get("similar_work_definition", ""),
+            "criteria": [{k: c.get(k) for k in keep} for c in crit.get("criteria", [])],
+            "criteria_pages": res.get("criteria_pages") or []}
 
 
 def guess_work_type(text: str, keywords: dict) -> str:
@@ -361,6 +450,21 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         else:
             shutil.copyfile(ref, dest)
 
+    def draft_library(item_id: int, dept_key: str, dept_name: str, res: dict, value: Optional[float],
+                      tender_ref: str, llm, model: str) -> int:
+        """Save this read as the department's draft library entry (used only once approved)."""
+        files = [d["file"] for d in res.get("documents") or [] if not d.get("error")]
+        outline = profile_outline(res, files)
+        profile = ""
+        try:
+            data = llm.json_call(PROFILE_SYSTEM, outline, PROFILE_SCHEMA, effort="low", max_tokens=2000)
+            profile = str((data or {}).get("profile") or "").strip()
+        except Exception:
+            profile = ""
+        return st.save_library_draft({"dept_key": dept_key, "dept_name": dept_name, "profile": profile or outline,
+                                      "gold": gold_of(res, value, tender_ref), "source": "training",
+                                      "source_training_id": item_id, "model": model})
+
     def read_training(item_id: int) -> dict:
         item = st.get_training(item_id)
         if not item:
@@ -383,22 +487,42 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                           "org_chain": item.get("dept_name") or ""}
                 for f in (item.get("upload") or {}).get("files", []):
                     fetch_ref(f["ref"], os.path.join(work, os.path.basename(f["name"])))
-            res = agent.analyze_files(work, tender, bid_store, NotedLLM(llm, item.get("notes") or ""), {},
-                                      log=logs.append, parts=("criteria",))
+            # The department's approved library entry (profile + gold example) guides whichever model reads.
+            ref_entry = st.approved_library(item.get("dept_key") or "")
+            reader = NotedLLM(LibraryLLM(llm, ref_entry), item.get("notes") or "")
+            res = agent.analyze_files(work, tender, bid_store, reader, {}, log=logs.append, parts=("criteria",))
             crit = res.get("criteria") or {}
+            # Department and value can be left out on upload: the documents say them.
+            found: dict = {}
+            dept_key, dept_name = item.get("dept_key") or "", item.get("dept_name") or ""
+            if not dept_key:
+                employer = ((res.get("tender") or {}).get("employer") or "").strip()
+                if employer:
+                    dept_key, dept_name = org_key_for(employer), employer
+                    found.update(dept_key=dept_key, dept_name=dept_name)
             value = item.get("value_cr")
             if value is None and item.get("tender_db_id"):
                 value = parse_value_cr(tender.get("tender_value"))
+            if value is None:
+                value = value_from_docs(work)
             keep = ("ref", "subject", "requirement", "metric", "threshold_inr_cr", "threshold_count",
                     "period_years", "page")
             result = {"value_cr": value, "source": crit.get("source", ""), "ai_error": crit.get("ai_error", ""),
                       "criteria": [{k: c.get(k) for k in keep} for c in crit.get("criteria", [])],
-                      "criteria_pages": res.get("criteria_pages", [])}
+                      "criteria_pages": res.get("criteria_pages", []),
+                      "library_used": bool(ref_entry)}
             ok = crit.get("source") == "ai" and result["criteria"]
+            used_model = (getattr(llm, "used_name", "") or model_name) if model_name == "list" else model_name
+            if ok and dept_key:
+                try:
+                    draft_library(item_id, dept_key, dept_name, res, value,
+                                  str(tender.get("tender_id") or "") if item.get("tender_db_id") else
+                                  (item.get("upload") or {}).get("title", ""), llm, used_model)
+                except Exception as e:  # the read itself succeeded; the draft is a bonus
+                    logs.append(f"library draft failed: {e}")
             return st.update_training(item_id, status="read" if ok else "failed", value_cr=value, result=result,
                                       error="" if ok else (crit.get("ai_error") or "No criteria found."),
-                                      source_model=(getattr(llm, "used_name", "") or model_name)
-                                      if model_name == "list" else model_name, read_at=time.time()) or {}
+                                      source_model=used_model, read_at=time.time(), **found) or {}
         except HTTPException:
             st.update_training(item_id, status="queued")
             raise
@@ -743,11 +867,21 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         return st.get_training(tid) or {}
 
     @admin.post(base + "/training/upload")
-    def admin_training_upload(dept_name: str = Form(...), work_type: str = Form(...), value_cr: float = Form(...),
+    def admin_training_upload(work_type: str = Form(...), dept_name: str = Form(""), value_cr: str = Form(""),
                               notes: str = Form(""), title: str = Form(""),
                               files: list[UploadFile] = File(...)) -> dict:
+        # Department and value are optional: left blank, the reader takes them from the documents.
         if work_type not in WORK_TYPES:
             raise HTTPException(400, "Unknown work type.")
+        dept_name = (dept_name or "").strip()
+        value = None
+        if str(value_cr or "").strip():
+            try:
+                value = float(str(value_cr).replace(",", "").strip())
+            except ValueError:
+                value = parse_value_cr(value_cr)
+                if value is None:
+                    raise HTTPException(400, "Tender value should be a number in ₹ crore.")
         import project_files
         import storage_runtime
 
@@ -781,8 +915,8 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         if not saved:
             raise HTTPException(400, "No files.")
         tid = st.add_training({"upload": {"title": title or ", ".join(s["name"] for s in saved), "files": saved},
-                               "dept_key": org_key_for(dept_name), "dept_name": dept_name, "work_type": work_type,
-                               "value_cr": value_cr, "notes": notes})
+                               "dept_key": org_key_for(dept_name) if dept_name else "", "dept_name": dept_name,
+                               "work_type": work_type, "value_cr": value, "notes": notes})
         return st.get_training(tid) or {}
 
     @admin.patch(base + "/training/{item_id}")
@@ -811,6 +945,72 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
             raise HTTPException(404, "Not found.")
         raise_flag("train")
         return out
+
+    # ------------------------------------------------ department library
+    # A layout profile + a checked criteria example per department. Training drafts them;
+    # once approved, every model that reads that department's documents gets them as reference.
+    @admin.get(base + "/library")
+    def admin_library() -> dict:
+        items = st.list_library()
+        names = {}
+        for t in st.list_training():
+            if t.get("dept_key") and t.get("dept_name"):
+                names[t["dept_key"]] = t["dept_name"]
+        for r in st.list_rules(scope="global"):
+            if r.get("dept_key") and r.get("dept_name"):
+                names.setdefault(r["dept_key"], r["dept_name"])
+        return {"items": items,
+                "departments": [{"dept_key": k, "dept_name": v} for k, v in sorted(names.items(), key=lambda kv: kv[1].lower())]}
+
+    @admin.put(base + "/library/{entry_id}")
+    def admin_library_save(entry_id: int, body: LibraryIn) -> dict:
+        entry = st.get_library(entry_id)
+        if not entry:
+            raise HTTPException(404, "Library entry not found.")
+        fields = {k: v for k, v in body.model_dump().items() if v is not None}
+        if "gold" in fields and not isinstance(fields["gold"], (dict, list)):
+            raise HTTPException(400, "The gold example must be JSON (an object or a list).")
+        out = st.update_library(entry_id, **fields)
+        if body.dept_name is not None and body.dept_name.strip():
+            key = org_key_for(body.dept_name)
+            if key != entry["dept_key"]:
+                with st.conn() as c:
+                    c.execute("UPDATE screener_library SET dept_key=? WHERE id=?", (key, int(entry_id)))
+                    c.commit()
+                out = st.get_library(entry_id)
+        return out or {}
+
+    @admin.post(base + "/library/{entry_id}/approve")
+    def admin_library_approve(entry_id: int) -> dict:
+        out = st.approve_library(entry_id, "operator")
+        if not out:
+            raise HTTPException(404, "Library entry not found.")
+        return out
+
+    @admin.delete(base + "/library/{entry_id}")
+    def admin_library_delete(entry_id: int) -> dict:
+        if not st.delete_library(entry_id):
+            raise HTTPException(404, "Library entry not found.")
+        return {"ok": True}
+
+    @admin.post(base + "/library/import")
+    def admin_library_import(dept_name: str = Form(...), profile: str = Form(""), gold: str = Form(""),
+                             source: str = Form("mac-import")) -> dict:
+        """Adds a department entry made elsewhere (e.g. the Mac Tender QC library) as a draft."""
+        name = dept_name.strip()
+        if not name:
+            raise HTTPException(400, "Department name is required.")
+        gold_val = None
+        if gold.strip():
+            try:
+                gold_val = json.loads(gold)
+            except ValueError:
+                raise HTTPException(400, "gold is not valid JSON.")
+        if not profile.strip() and gold_val is None:
+            raise HTTPException(400, "Give a profile, a gold example, or both.")
+        eid = st.save_library_draft({"dept_key": org_key_for(name), "dept_name": name, "profile": profile.strip(),
+                                     "gold": gold_val, "source": (source or "manual")[:40], "model": ""})
+        return st.get_library(eid) or {}
 
     @admin.get(base + "/orgs")
     def admin_orgs() -> dict:

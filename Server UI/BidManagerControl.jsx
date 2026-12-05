@@ -282,6 +282,25 @@ function createApi(base, adminKey) {
         status: j.status === 'completed' ? 'done' : j.status,
         progress: j.progress ?? 0,
         startedAt: j.startedAt || null,
+        createdAt: j.createdAt || null,
+        error: j.error || '',
+      }));
+    },
+    // WIRE: GET /admin/jobs/archive — finished jobs cleared in the last 30 days
+    async jobsArchive() {
+      const raw = await apiFetch(base, '/admin/jobs/archive', { adminKey });
+      return (raw.jobs || []).map((j) => ({
+        id: j.id,
+        tenderId: j.tenderId || '',
+        portal: j.portal || '',
+        kind: j.kind || '',
+        status: j.status === 'completed' ? 'done' : j.status,
+        progress: j.status === 'done' || j.status === 'completed' ? 100 : 0,
+        startedAt: j.startedAt || null,
+        createdAt: j.createdAt || null,
+        finishedAt: j.finishedAt || null,
+        archivedAt: j.archivedAt || null,
+        archived: true,
         error: j.error || '',
       }));
     },
@@ -725,6 +744,18 @@ function Field({ label, hint, children, dirty, stacked = false }) {
   );
 }
 
+// One cell of a horizontal form row: a label line on top (blank for buttons) and
+// a fixed-height control line, so inputs, selects and buttons in the row share
+// one centre line. No underline (unlike Field).
+function FormSlot({ label = '', children }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span style={{ fontSize: 13, color: c.ink, fontWeight: 500, lineHeight: '18px', minHeight: 18 }}>{label || ' '}</span>
+      <div className="flex items-center gap-2" style={{ minHeight: 36 }}>{children}</div>
+    </div>
+  );
+}
+
 const DISABLED_STYLE = { opacity: 0.45, cursor: 'not-allowed' };
 
 function NumIn({ value, onChange, suffix, w = 88, step = 1, min, max, disabled = false }) {
@@ -761,22 +792,26 @@ function Select({ value, onChange, options, w = 160, disabled = false }) {
 }
 
 // Weekday toggles (SUN..SAT). value / onChange use a comma list of lowercase keys, e.g. "mon,tue".
-function WeekdayPicker({ value, onChange, disabled = false }) {
+// `compact`: one-letter days in a single joined strip, the height of a text
+// input, so it sits in line with the other fields of a toolbar row.
+function WeekdayPicker({ value, onChange, disabled = false, compact = false }) {
   const days = new Set(String(value || '').split(',').map((d) => d.trim()).filter(Boolean));
   return (
-    <div className="flex flex-wrap gap-1" style={disabled ? DISABLED_STYLE : undefined}>
-      {WEEKDAY_OPTIONS.map(({ key, label }) => {
+    <div className={compact ? 'flex flex-nowrap' : 'flex flex-wrap gap-1'} style={disabled ? DISABLED_STYLE : undefined}>
+      {WEEKDAY_OPTIONS.map(({ key, label }, i) => {
         const active = days.has(key);
         return (
-          <button key={key} type="button" disabled={disabled} onClick={() => {
+          <button key={key} type="button" disabled={disabled} title={compact ? label : undefined} onClick={() => {
             const next = new Set(days);
             if (active) next.delete(key); else next.add(key);
             onChange(WEEKDAY_OPTIONS.map((w) => w.key).filter((k) => next.has(k)).join(','));
           }} style={{
-            fontFamily: mono, fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', padding: '4px 10px',
+            fontFamily: mono, fontSize: compact ? 12 : 11, letterSpacing: '0.08em', textTransform: 'uppercase',
+            padding: compact ? '5px 0' : '4px 10px', width: compact ? 26 : undefined, lineHeight: compact ? '18px' : undefined,
             background: active ? c.ink : c.card, color: active ? '#fff' : c.ink40,
-            border: `1px solid ${active ? c.ink : c.rule}`, cursor: disabled ? 'not-allowed' : 'pointer',
-          }}>{label}</button>
+            border: `1px solid ${active ? c.ink : c.rule}`, marginLeft: compact && i > 0 ? -1 : 0,
+            position: 'relative', zIndex: active ? 1 : 0, cursor: disabled ? 'not-allowed' : 'pointer',
+          }}>{compact ? label.charAt(0) : label}</button>
         );
       })}
     </div>
@@ -1268,6 +1303,8 @@ function ConfigPanel({ toast, env, base, adminKey, setBase, dbUrl, setDbUrl, sto
 function JobsPanel({ toast, base, adminKey }) {
   const api = useMemo(() => createApi(base, adminKey), [base, adminKey]);
   const [jobs, setJobs] = useState(null);
+  const [archive, setArchive] = useState([]);
+  const [archiveMissing, setArchiveMissing] = useState(false);
   const [loadError, setLoadError] = useState('');
   const loadingRef = useRef(false);
   const [filter, setFilter] = useState('all');
@@ -1277,7 +1314,14 @@ function JobsPanel({ toast, base, adminKey }) {
     loadingRef.current = true;
     try {
       setLoadError('');
-      setJobs(await api.jobs());
+      const [live, cleared] = await Promise.all([
+        api.jobs(),
+        // Older servers have no archive: keep the queue working without it.
+        api.jobsArchive().then((rows) => { setArchiveMissing(false); return rows; })
+          .catch(() => { setArchiveMissing(true); return []; }),
+      ]);
+      setJobs(live);
+      setArchive(cleared);
     } catch (err) {
       const message = err.message || 'Could not load jobs';
       setLoadError(message);
@@ -1302,8 +1346,20 @@ function JobsPanel({ toast, base, adminKey }) {
   if (!jobs) return <Panel code="JOB" title="Jobs"><Card><Empty icon={Loader2} title="Loading queue…" /></Card></Panel>;
 
   const counts = jobs.reduce((a, j) => ({ ...a, [j.status]: (a[j.status] || 0) + 1 }), {});
-  const shown = filter === 'all' ? jobs : jobs.filter((j) => j.status === filter);
-  const tone = { running: 'info', queued: 'neutral', done: 'ok', failed: 'error' };
+  // Failed jobs stay visible under Failed after "Clear finished" (from the archive).
+  const liveIds = new Set(jobs.map((j) => j.id));
+  const archivedFailed = archive.filter((j) => j.status === 'failed' && !liveIds.has(j.id));
+  const failedCount = (counts.failed || 0) + archivedFailed.length;
+  const picked = filter === 'all' ? jobs
+    : filter === 'archive' ? archive
+      : filter === 'failed' ? [...jobs.filter((j) => j.status === 'failed'), ...archivedFailed]
+        : jobs.filter((j) => j.status === filter);
+  // Latest first: by creation time (older servers: start/finish time); ties and
+  // missing times keep the server's order reversed (it lists oldest first).
+  const when = (j) => j.createdAt || j.startedAt || j.finishedAt || j.archivedAt || 0;
+  const shown = picked.map((j, i) => [j, i]).sort((a, b) => (when(b[0]) - when(a[0])) || (b[1] - a[1])).map(([j]) => j);
+  const tone = { running: 'info', queued: 'neutral', done: 'ok', failed: 'error', cancelled: 'neutral' };
+  const filterLabel = { archive: `archive · 30 days (${archive.length})`, failed: `failed (${failedCount})` };
 
   return (
     <Panel
@@ -1311,7 +1367,7 @@ function JobsPanel({ toast, base, adminKey }) {
       right={
         <div className="flex items-center gap-2">
           <Btn size="sm" icon={Trash2} onClick={async () => {
-            try { await api.jobAction(); toast('Finished jobs cleared'); load(); }
+            try { await api.jobAction(); toast(archiveMissing ? 'Finished jobs cleared' : 'Finished jobs cleared and moved to Archive'); load(); }
             catch (err) { toast(err.message || 'Could not clear jobs'); }
           }}>Clear finished</Btn>
           <Btn size="sm" icon={RefreshCw} onClick={load}>Refresh</Btn>
@@ -1330,37 +1386,42 @@ function JobsPanel({ toast, base, adminKey }) {
         ['Running', String(counts.running || 0).padStart(2, '0'), c.indigo],
         ['Queued', String(counts.queued || 0).padStart(2, '0'), c.ink60],
         ['Finished', String(counts.done || 0).padStart(2, '0'), c.seal],
-        ['Failed', String(counts.failed || 0).padStart(2, '0'), c.stamp],
+        ['Failed', String(failedCount).padStart(2, '0'), c.stamp],
       ]} />
 
       <div className="flex flex-wrap gap-1.5 mb-3">
-        {['all', 'running', 'queued', 'done', 'failed'].map((f) => (
+        {['all', 'running', 'queued', 'done', 'failed', 'archive'].map((f) => (
           <button key={f} onClick={() => setFilter(f)}
             style={{
               fontFamily: mono, fontSize: 11, letterSpacing: '0.08em', textTransform: 'uppercase', padding: '4px 10px',
               background: filter === f ? c.ink : c.card, color: filter === f ? '#fff' : c.ink60,
               border: `1px solid ${filter === f ? c.ink : c.rule}`, cursor: 'pointer',
-            }}>{f}</button>
+            }}>{filterLabel[f] || f}</button>
         ))}
       </div>
 
       <Card pad={false}>
-        {shown.length === 0 ? (
-          <Empty icon={Layers} title="Nothing in this state right now." />
+        {filter === 'archive' && archiveMissing ? (
+          <Empty icon={Layers} title="This server has no job archive yet. Deploy the latest server to keep cleared jobs for 30 days." />
+        ) : shown.length === 0 ? (
+          <Empty icon={Layers} title={filter === 'archive' ? 'No cleared jobs in the last 30 days.' : 'Nothing in this state right now.'} />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full" style={{ borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ background: c.paper }}>
-                  {['Job', 'Tender ID', 'Portal', 'Task', 'State', 'Progress', 'Elapsed', ''].map((th) => (
+                  {['Job', 'Tender ID', 'Portal', 'Task', 'State', 'Progress', filter === 'archive' ? 'Finished' : 'Elapsed', ''].map((th) => (
                     <th key={th} className="text-left px-3 py-2" style={{ fontFamily: mono, fontSize: 10, letterSpacing: '0.1em', textTransform: 'uppercase', color: c.ink60, borderBottom: `1px solid ${c.rule}`, fontWeight: 500 }}>{th}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {shown.map((j) => (
-                  <tr key={j.id} style={{ borderBottom: `1px solid ${c.ruleSoft}` }}>
-                    <td className="px-3 py-2"><Mono style={{ fontSize: 12, color: c.ink60 }}>{j.id}</Mono></td>
+                  <tr key={`${j.archived ? 'a' : 'l'}-${j.id}`} style={{ borderBottom: `1px solid ${c.ruleSoft}` }}>
+                    <td className="px-3 py-2">
+                      <Mono style={{ fontSize: 12, color: c.ink60 }}>{j.id}</Mono>
+                      {j.archived && filter !== 'archive' && <div style={{ marginTop: 2 }}><Pill state="neutral">archived</Pill></div>}
+                    </td>
                     <td className="px-3 py-2">
                       <Mono style={{ fontSize: 12.5, color: c.ink }}>{j.tenderId}</Mono>
                       {j.error && <div style={{ fontSize: 11.5, color: c.stamp, marginTop: 2 }}>{j.error}</div>}
@@ -1374,7 +1435,11 @@ function JobsPanel({ toast, base, adminKey }) {
                         <Mono style={{ fontSize: 11, color: c.ink60 }}>{j.progress}%</Mono>
                       </div>
                     </td>
-                    <td className="px-3 py-2"><Mono style={{ fontSize: 11.5, color: c.ink60 }}>{j.startedAt ? fmtDur(Date.now() - j.startedAt) : '—'}</Mono></td>
+                    <td className="px-3 py-2"><Mono style={{ fontSize: 11.5, color: c.ink60 }}>{
+                      j.archived
+                        ? (j.finishedAt || j.archivedAt ? fmtDateTime(j.finishedAt || j.archivedAt) : '—')
+                        : (j.startedAt ? fmtDur(Date.now() - j.startedAt) : '—')
+                    }</Mono></td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
                       {j.status === 'running' || j.status === 'queued' ? (
                         <Btn size="sm" variant="danger" onClick={() => act(j.id, 'cancel')}>Cancel</Btn>
@@ -1427,6 +1492,7 @@ function ScraperPanel({ toast, base, adminKey }) {
   const [newWebsitePortalType, setNewWebsitePortalType] = useState('');
   const [editingJobId, setEditingJobId] = useState(null);
   const [editingJobOwner, setEditingJobOwner] = useState(null);
+  const [editingJobOriginal, setEditingJobOriginal] = useState(null);
   const [selectedSavedJobId, setSelectedSavedJobId] = useState(null);
   const [savedJobScheduleMode, setSavedJobScheduleMode] = useState('manual');
   const [savedJobScheduleAt, setSavedJobScheduleAt] = useState(() => toDateTimeLocal());
@@ -1624,8 +1690,19 @@ function ScraperPanel({ toast, base, adminKey }) {
     const owner = ownerName.trim();
     const name = jobName.trim();
     if (!owner || !name) return toast('Enter both user/owner and job name');
-    if (jobType === 'scrape' && selectedOrgs.size === 0) return toast('Select at least one organization');
-    if (jobType === 'download' && selectedTenders.size === 0) return toast('Select at least one tender');
+    const useEdit = editingJobId && !asNew;
+    const wholeSite = jobType === 'website';
+    // While editing, an empty selection keeps the job's saved organizations /
+    // tenders, so a rename (or schedule change) works even when the saved rows
+    // aren't in the loaded lists.
+    const keepOrgs = editingJobId && selectedOrgs.size === 0 ? (editingJobOriginal?.org_ids || []) : [...selectedOrgs];
+    const keepTenders = editingJobId && selectedTenders.size === 0 ? (editingJobOriginal?.tender_ids || []) : [...selectedTenders];
+    // Entire website: every org on the site. A non-empty org list is what makes
+    // the server refresh the org list and then scrape every org one by one.
+    const allOrgIds = organizations.map((org) => org.id);
+    if (wholeSite && allOrgIds.length === 0) return toast('No organizations for this website yet. Press Run above to load them first.');
+    if (jobType === 'scrape' && keepOrgs.length === 0) return toast('Select at least one organization');
+    if (jobType === 'download' && keepTenders.length === 0) return toast('Select at least one tender');
     const scheduledForAt = savedJobScheduleMode === 'manual' ? 0 : new Date(savedJobScheduleAt).getTime() / 1000;
     if (savedJobScheduleMode !== 'manual' && (!Number.isFinite(scheduledForAt) || scheduledForAt <= Date.now() / 1000)) {
       return toast('Choose a scheduled date and time in the future');
@@ -1634,14 +1711,14 @@ function ScraperPanel({ toast, base, adminKey }) {
     if (savedJobScheduleMode === 'interval' && intervalMinutes <= 0) return toast('Enter a positive repeat interval');
     const runDays = jobRunDays.split(',').filter(Boolean);
     if (savedJobScheduleMode === 'interval' && runDays.length === 0) return toast('Pick at least one run day');
-    const useEdit = editingJobId && !asNew;
     setBusy('save-custom');
     try {
       const saved = await api.saveCustomJob({
-        owner_name: useEdit ? (editingJobOwner || owner) : owner, name, website_id: Number(websiteId), job_type: jobType,
-        org_ids: [...selectedOrgs],
-        tender_ids: [...selectedTenders],
-        all_organizations: false,
+        owner_name: useEdit ? (editingJobOwner || owner) : owner, name, website_id: Number(websiteId),
+        job_type: wholeSite ? 'scrape' : jobType,
+        org_ids: wholeSite ? allOrgIds : keepOrgs,
+        tender_ids: keepTenders,
+        all_organizations: wholeSite,
         download_mode: 'auto', schedule_enabled: savedJobScheduleMode !== 'manual',
         schedule_mode: savedJobScheduleMode,
         interval_minutes: savedJobScheduleMode === 'interval' ? intervalMinutes : 0,
@@ -1670,8 +1747,9 @@ function ScraperPanel({ toast, base, adminKey }) {
     setEditingJobOwner(job.owner_name);
     setSelectedSavedJobId(job.id);
     setJobName(job.name);
+    setEditingJobOriginal({ org_ids: job.org_ids || [], tender_ids: job.tender_ids || [] });
     setJobRunDays((job.run_days && job.run_days.length ? job.run_days : DEFAULT_RUN_DAYS.split(',')).join(','));
-    setJobType(job.job_type === 'both' ? 'download' : (job.job_type || 'scrape'));
+    setJobType(job.job_type === 'both' ? 'download' : job.all_organizations ? 'website' : (job.job_type || 'scrape'));
     setSavedJobScheduleMode(job.schedule_mode || (job.schedule_enabled ? 'interval' : 'manual'));
     setSavedJobScheduleAt(toDateTimeLocal(job.next_run_at || job.scheduled_for_at || undefined));
     const minutes = Number(job.interval_minutes) || 180;
@@ -1771,7 +1849,7 @@ function ScraperPanel({ toast, base, adminKey }) {
     && !(hideExistingTenders && tenderJobs.get(tender.id)?.recurring && !selectedTenders.has(tender.id)));
   const currentSelectedOrgCount = organizations.filter((org) => selectedOrgs.has(org.id)).length;
   const currentSelectedTenderCount = tenders.filter((tender) => selectedTenders.has(tender.id)).length;
-  const selectionReady = jobType === 'scrape' ? selectedOrgs.size > 0 : selectedTenders.size > 0;
+  const selectionReady = jobType === 'website' ? organizations.length > 0 : jobType === 'scrape' ? selectedOrgs.size > 0 : selectedTenders.size > 0;
   const formActive = addingJob || Boolean(editingJobId);
   const hasAnySelection = selectedOrgs.size > 0 || selectedTenders.size > 0;
   const closeAddForm = () => {
@@ -1854,10 +1932,11 @@ function ScraperPanel({ toast, base, adminKey }) {
             <div style={{ fontSize: 12, color: c.ink60 }}>Save the current selection, run it manually, or schedule it for a specific time.</div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <TextIn value={ownerName} onChange={setOwnerName} w={150} placeholder="User / owner" disabled={!formActive} />
-            <TextIn value={jobName} onChange={setJobName} w={190} placeholder="Custom job name" disabled={!formActive} />
-            <Select value={jobType} onChange={setJobType} w={120} disabled={!formActive} options={[
-              { value: 'scrape', label: 'Scrape' },
+            <TextIn value={ownerName} onChange={setOwnerName} w={110} placeholder="User / owner" disabled={!formActive} />
+            <TextIn value={jobName} onChange={setJobName} w={160} placeholder="Custom job name" disabled={!formActive} />
+            <Select value={jobType} onChange={setJobType} w={150} disabled={!formActive} options={[
+              { value: 'scrape', label: 'Selected orgs' },
+              { value: 'website', label: 'Entire website' },
               { value: 'download', label: 'Download' },
             ]} />
             <Select value={savedJobScheduleMode} onChange={setSavedJobScheduleMode} w={118} disabled={!formActive} options={[
@@ -1867,24 +1946,24 @@ function ScraperPanel({ toast, base, adminKey }) {
             ]} />
             {savedJobScheduleMode !== 'manual' && <TextIn type="datetime-local" value={savedJobScheduleAt} onChange={setSavedJobScheduleAt} w={178} disabled={!formActive} />}
             {savedJobScheduleMode === 'interval' && <>
-              <NumIn value={repeatInterval} onChange={setRepeatInterval} min={1} w={70} disabled={!formActive} />
-              <Select value={repeatUnit} onChange={setRepeatUnit} w={92} disabled={!formActive} options={[
+              <NumIn value={repeatInterval} onChange={setRepeatInterval} min={1} w={56} disabled={!formActive} />
+              <Select value={repeatUnit} onChange={setRepeatUnit} w={90} disabled={!formActive} options={[
                 { value: 'minutes', label: 'Minutes' },
                 { value: 'hours', label: 'Hours' },
                 { value: 'days', label: 'Days' },
               ]} />
               <span title="Days this job may run (IST). The global 'Pause on these days' setting overrides this.">
-                <WeekdayPicker value={jobRunDays} onChange={setJobRunDays} disabled={!formActive} />
+                <WeekdayPicker compact value={jobRunDays} onChange={setJobRunDays} disabled={!formActive} />
               </span>
             </>}
             {editingJobId ? (
               <>
-                <Btn size="sm" busy={busy === 'save-custom'} disabled={!jobName.trim() || !selectionReady} onClick={() => saveNamedJob(false)}>Update</Btn>
-                <Btn size="sm" busy={busy === 'save-custom'} disabled={!jobName.trim() || !selectionReady} onClick={() => saveNamedJob(true)}>Save as new</Btn>
+                <Btn size="sm" busy={busy === 'save-custom'} disabled={!jobName.trim()} onClick={() => saveNamedJob(false)}>Update</Btn>
+                <Btn size="sm" busy={busy === 'save-custom'} disabled={!jobName.trim()} onClick={() => saveNamedJob(true)}>Save as new</Btn>
               </>
             ) : !addingJob ? (
               <Btn size="sm" icon={Plus} onClick={() => setAddingJob(true)}>Add</Btn>
-            ) : hasAnySelection ? (
+            ) : hasAnySelection || jobType === 'website' ? (
               <Btn size="sm" variant="primary" busy={busy === 'save-custom'} onClick={() => saveNamedJob(false)}>Save</Btn>
             ) : (
               <Btn size="sm" icon={X} onClick={closeAddForm}>Close</Btn>
@@ -1914,7 +1993,7 @@ function ScraperPanel({ toast, base, adminKey }) {
                     {job.job_type !== 'download' && (
                       <button onClick={() => toggleJobScope(job, 'orgs')} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'none', border: 'none', padding: 0, font: 'inherit', color: expandedJobId === job.id && expandedJobView === 'orgs' ? c.ink : c.ink60, cursor: 'pointer' }}>
                         {expandedJobId === job.id && expandedJobView === 'orgs' ? <ChevronDown size={13} style={{ color: c.ink40 }} /> : <ChevronRight size={13} style={{ color: c.ink40 }} />}
-                        {job.all_organizations ? (job.org_ids.length ? 'Website · refresh + scrape all' : 'Website · refresh orgs') : `${job.org_ids.length} organizations`}
+                        {job.all_organizations ? (job.org_ids.length ? 'Entire website · all orgs' : 'Website · refresh orgs only') : `${job.org_ids.length} organizations`}
                       </button>
                     )}
                     {job.job_type !== 'download' && job.job_type !== 'scrape' && <span>·</span>}
@@ -3573,9 +3652,13 @@ function DbPanel({ toast, env, base, adminKey, dbUrl, localScope }) {
    answers and training. It reads and answers only; saving is done in the apps. */
 // initialTenderId opens that tender straight away (Tender AI → "Ask the agent");
 // bare drops the panel header when it sits inside another panel.
-function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, bare = false }) {
-  const [tid, setTid] = useState(initialTenderId ? String(initialTenderId) : '');
+function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, initialTenderRef = '', bare = false }) {
+  // The operator types the portal tender ID; the chat itself is keyed by the row id.
+  const [tid, setTid] = useState(initialTenderRef || '');
   const [active, setActive] = useState(0);
+  const [activeInfo, setActiveInfo] = useState(null);
+  const [matches, setMatches] = useState([]);
+  const [finding, setFinding] = useState(false);
   const [chat, setChat] = useState({ messages: [], status: 'idle', progress: '', partial: '' });
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -3590,16 +3673,29 @@ function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, bare 
     const t = setInterval(() => { refresh(active).catch(() => {}); }, 1000);
     return () => clearInterval(t);
   }, [active, chat.status, refresh]);
+  const openRow = async (row) => {
+    try { await refresh(row.id); setActive(row.id); setActiveInfo(row); setMatches([]); } catch (e) { toast(`Tender ${row.tender_id || row.id}: ${e.message}`); }
+  };
   const open = async () => {
-    const id = Number(tid);
-    if (!id) return;
-    try { await refresh(id); setActive(id); } catch (e) { toast(`Tender ${id}: ${e.message}`); }
+    const ref = tid.trim();
+    if (!ref) return;
+    setFinding(true);
+    try {
+      const r = await apiFetch(base, `/admin/bid-agent/tender-lookup?tender_id=${encodeURIComponent(ref)}`, { adminKey });
+      const items = r.items || [];
+      if (items.length === 0) { setMatches([]); toast(`No tender with ID ${ref}`); }
+      else if (items.length === 1) await openRow(items[0]);
+      else setMatches(items); // same ID on more than one portal: let the operator pick
+    } catch (e) {
+      toast(/not found|404/i.test(String(e.message)) ? 'This server needs the latest update to find tenders by ID.' : `Tender ${ref}: ${e.message}`);
+    } finally { setFinding(false); }
   };
   useEffect(() => {
     if (!initialTenderId) return;
-    setTid(String(initialTenderId));
-    refresh(initialTenderId).then(() => setActive(initialTenderId)).catch((e) => toast(`Tender ${initialTenderId}: ${e.message}`));
-  }, [initialTenderId, refresh, toast]);
+    setTid(initialTenderRef || '');
+    refresh(initialTenderId).then(() => { setActive(initialTenderId); setActiveInfo({ id: initialTenderId, tender_id: initialTenderRef }); setMatches([]); })
+      .catch((e) => toast(`Tender ${initialTenderRef || initialTenderId}: ${e.message}`));
+  }, [initialTenderId, initialTenderRef, refresh, toast]);
   const send = async () => {
     if (!msg.trim() || !active) return;
     setBusy(true);
@@ -3611,11 +3707,31 @@ function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, bare 
   const working = chat.status === 'working';
   const body = (
       <Card>
-        <div className="flex flex-wrap items-end gap-2">
-          <Field label="Tender row id" stacked><TextIn value={tid} onChange={setTid} placeholder="e.g. 501" w={120} /></Field>
-          <Btn icon={MessageSquare} onClick={open}>Open</Btn>
-          {active > 0 && chat.messages.length > 0 && !working && <Btn variant="danger" icon={Trash2} onClick={clear}>Clear</Btn>}
+        <div className="flex flex-wrap items-end gap-3">
+          <FormSlot label="Tender ID">
+            <span onKeyDown={(e) => { if (e.key === 'Enter') open(); }}><TextIn value={tid} onChange={setTid} placeholder="e.g. 2026_PWD_123456_1" w={260} /></span>
+            <Btn icon={MessageSquare} busy={finding} onClick={open}>Start chat</Btn>
+            {active > 0 && chat.messages.length > 0 && !working && <Btn variant="danger" icon={Trash2} onClick={clear}>Clear</Btn>}
+          </FormSlot>
+          {active > 0 && activeInfo && (
+            <FormSlot>
+              <span style={{ fontSize: 12.5, color: c.ink60 }}>
+                Chatting on <Mono style={{ color: c.ink }}>{activeInfo.tender_id || `row ${activeInfo.id}`}</Mono>{activeInfo.title ? ` · ${activeInfo.title}` : ''}{activeInfo.website ? ` · ${activeInfo.website}` : ''}
+              </span>
+            </FormSlot>
+          )}
         </div>
+        {matches.length > 1 && (
+          <div className="mt-3" style={{ border: `1px solid ${c.ruleSoft}` }}>
+            <div style={{ fontSize: 12, color: c.ink60, padding: '6px 8px' }}>This tender ID is on more than one portal. Pick one:</div>
+            {matches.map((m) => (
+              <div key={m.id} className="flex items-center justify-between gap-3" style={{ padding: '6px 8px', borderTop: `1px solid ${c.ruleSoft}` }}>
+                <span style={{ fontSize: 12.5 }}>{m.title || m.tender_id} <Mono style={{ fontSize: 10.5, color: c.ink40 }}>{m.website}{m.closing_date ? ` · closes ${m.closing_date}` : ''}</Mono></span>
+                <Btn size="sm" icon={MessageSquare} onClick={() => openRow(m)}>Chat</Btn>
+              </div>
+            ))}
+          </div>
+        )}
         {active > 0 && (
           <div className="mt-3">
             <div style={{ maxHeight: 420, overflow: 'auto', border: `1px solid ${c.ruleSoft}`, padding: 8, userSelect: 'text' }}>
@@ -3939,7 +4055,7 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
   const search = async () => { try { setCands((await call(`/training/candidates?q=${encodeURIComponent(q)}`)).items || []); } catch (e) { toast(e.message); } };
   const add = async (t, wt) => { try { await call('/training', { method: 'POST', body: { tender_db_id: t.id, work_type: wt || t.work_type, notes } }); toast('Added to training'); load(); } catch (e) { toast(e.message); } };
   const upload = async () => {
-    if (!up.files?.length || !up.dept_name || !up.value_cr) { toast('Choose files and enter department and value'); return; }
+    if (!up.files?.length) { toast('Choose the documents to upload'); return; }
     setBusy('upload');
     try {
       const fd = new FormData();
@@ -3961,12 +4077,13 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
         <SubHead>Rulebook builder</SubHead>
         {!b ? 'Loading…' : (
           <div className="flex flex-wrap items-end gap-3">
-            <Field label="Builder" stacked><div className="flex items-center gap-2"><Toggle checked={!!b.builder.enabled} onChange={(on) => saveBuilder({ enabled: on })} /><span style={{ fontSize: 12 }}>{b.builder.enabled ? 'On' : 'Off'}</span></div></Field>
-            <Field label="Reader model (reads the criteria)" stacked><Select value={b.builder.reader || ''} onChange={(x) => saveBuilder({ reader: x })} options={[{ value: '', label: 'Choose…' }, ...b.readers.map((r) => ({ value: r.name, label: r.label }))]} w={240} /></Field>
-            <Field label="Monthly read limit" stacked><TextIn value={String(b.builder.monthly_cap ?? 100)} onChange={(x) => setB((o) => ({ ...o, builder: { ...o.builder, monthly_cap: x } }))} w={90} /></Field>
-            <Btn size="sm" onClick={() => saveBuilder({ monthly_cap: Number(b.builder.monthly_cap) || 0 })}>Save limit</Btn>
-            <RegisterRow label="Reads this month" value={String(b.reads_this_month)} />
-            <Btn variant="primary" icon={Play} onClick={async () => { await call('/builder/train', { method: 'POST' }); toast('Training starts within a minute'); }} disabled={!b.builder.enabled || !b.builder.reader}>Train</Btn>
+            <FormSlot label="Builder"><Toggle checked={!!b.builder.enabled} onChange={(on) => saveBuilder({ enabled: on })} /><span style={{ fontSize: 12 }}>{b.builder.enabled ? 'On' : 'Off'}</span></FormSlot>
+            <FormSlot label="Reader model (reads the criteria)"><Select value={b.builder.reader || ''} onChange={(x) => saveBuilder({ reader: x })} options={[{ value: '', label: 'Choose…' }, ...b.readers.map((r) => ({ value: r.name, label: r.label }))]} w={240} /></FormSlot>
+            <FormSlot label="Monthly read limit"><TextIn value={String(b.builder.monthly_cap ?? 100)} onChange={(x) => setB((o) => ({ ...o, builder: { ...o.builder, monthly_cap: x } }))} w={90} />
+              <Btn size="sm" onClick={() => saveBuilder({ monthly_cap: Number(b.builder.monthly_cap) || 0 })}>Save limit</Btn>
+            </FormSlot>
+            <FormSlot><RegisterRow label="Reads this month" value={String(b.reads_this_month)} /></FormSlot>
+            <FormSlot><Btn variant="primary" icon={Play} onClick={async () => { await call('/builder/train', { method: 'POST' }); toast('Training starts within a minute'); }} disabled={!b.builder.enabled || !b.builder.reader}>Train</Btn></FormSlot>
           </div>
         )}
         {b && !b.builder.reader && <p className="mt-2" style={{ fontSize: 12, color: c.amber }}>Choose a reader model to start. Claude reads tender pages most accurately (paid); free providers read text only.</p>}
@@ -3975,9 +4092,8 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
       <Card style={{ marginBottom: 10 }}>
         <SubHead>Add downloaded tenders</SubHead>
         <div className="flex flex-wrap items-end gap-2">
-          <Field label="Search (tender ID, title, department)" stacked><TextIn value={q} onChange={setQ} w={300} /></Field>
-          <Field label="Note for the reader (optional)" stacked><TextIn value={notes} onChange={setNotes} w={300} placeholder="e.g. criteria in NIT clause 4" /></Field>
-          <Btn icon={Search} onClick={search}>Search</Btn>
+          <FormSlot label="Search (tender ID, title, department)"><TextIn value={q} onChange={setQ} w={300} /></FormSlot>
+          <FormSlot label="Note for the reader (optional)"><TextIn value={notes} onChange={setNotes} w={300} placeholder="e.g. criteria in NIT clause 4" /><Btn icon={Search} onClick={search}>Search</Btn></FormSlot>
         </div>
         {cands.length > 0 && (
           <table className="w-full mt-2" style={{ borderCollapse: 'collapse' }}>
@@ -3998,12 +4114,11 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
       <Card style={{ marginBottom: 10 }}>
         <SubHead>Upload documents of another tender</SubHead>
         <div className="flex flex-wrap items-end gap-2">
-          <Field label="Department" stacked><TextIn value={up.dept_name} onChange={(x) => setUp((u) => ({ ...u, dept_name: x }))} w={240} /></Field>
-          <Field label="Work type" stacked><Select value={up.work_type} onChange={(x) => setUp((u) => ({ ...u, work_type: x }))} options={wtOpts} w={140} /></Field>
-          <Field label="Tender value ₹ Cr" stacked><TextIn value={up.value_cr} onChange={(x) => setUp((u) => ({ ...u, value_cr: x }))} w={100} /></Field>
-          <Field label="Note (optional)" stacked><TextIn value={up.notes} onChange={(x) => setUp((u) => ({ ...u, notes: x }))} w={220} /></Field>
-          <input type="file" multiple onChange={(e) => setUp((u) => ({ ...u, files: e.target.files }))} style={{ fontSize: 12 }} />
-          <Btn icon={Upload} busy={busy === 'upload'} onClick={upload}>Upload</Btn>
+          <FormSlot label="Department (optional)"><TextIn value={up.dept_name} onChange={(x) => setUp((u) => ({ ...u, dept_name: x }))} w={240} placeholder="read from documents" /></FormSlot>
+          <FormSlot label="Work type"><Select value={up.work_type} onChange={(x) => setUp((u) => ({ ...u, work_type: x }))} options={wtOpts} w={140} /></FormSlot>
+          <FormSlot label="Tender value ₹ Cr (optional)"><TextIn value={up.value_cr} onChange={(x) => setUp((u) => ({ ...u, value_cr: x }))} w={170} placeholder="read from documents" /></FormSlot>
+          <FormSlot label="Note (optional)"><TextIn value={up.notes} onChange={(x) => setUp((u) => ({ ...u, notes: x }))} w={220} /></FormSlot>
+          <FormSlot label="Documents"><input type="file" multiple onChange={(e) => setUp((u) => ({ ...u, files: e.target.files }))} style={{ fontSize: 12 }} /><Btn icon={Upload} busy={busy === 'upload'} onClick={upload}>Upload</Btn></FormSlot>
         </div>
       </Card>
 
@@ -4015,9 +4130,9 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
               {items.map((it) => (
                 <tr key={it.id}>
                   <td style={td}><div style={{ fontWeight: 500 }}>{it.title}</div><Mono style={{ fontSize: 10.5, color: c.ink40 }}>{it.tender_ref || 'upload'}</Mono></td>
-                  <td style={td}>{it.dept_name}</td>
+                  <td style={td}>{it.dept_name || <span style={{ color: c.ink40 }}>{it.status === 'read' ? 'not found' : 'found on read'}</span>}</td>
                   <td style={td}><Select value={it.work_type} onChange={(x) => patch(it, { work_type: x })} options={wtOpts} w={130} /></td>
-                  <td style={td}>{it.value_cr != null ? `₹${it.value_cr} Cr` : '—'}</td>
+                  <td style={td}>{it.value_cr != null ? `₹${it.value_cr} Cr` : <span style={{ color: c.ink40 }}>{it.status === 'read' ? 'not found' : 'found on read'}</span>}</td>
                   <td style={{ ...td, fontSize: 11.5, color: c.ink60, maxWidth: 220 }}>{it.notes}</td>
                   <td style={td}><Mono style={{ color: tone[it.status] || c.ink }}>{it.status}</Mono>{it.error && <div style={{ fontSize: 11, color: c.stamp, maxWidth: 220 }}>{it.error}</div>}{it.source_model && <div style={{ fontSize: 10.5, color: c.ink40 }}>{it.source_model}</div>}</td>
                   <td style={{ ...td, textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -4030,7 +4145,113 @@ function ScreenerTraining({ call, toast, base, adminKey, workTypes }) {
           </table>
         )}
       </Card>
+
+      <ScreenerLibrary call={call} toast={toast} />
     </>
+  );
+}
+
+// Department library: a layout profile + a checked criteria example ("gold") per department, kept on the
+// server. Training drafts them; once approved, any model (Claude, Gemini, Groq, Ollama…) reading that
+// department's documents gets them as reference, so switching models needs no retraining.
+function ScreenerLibrary({ call, toast }) {
+  const [data, setData] = useState(null);
+  const [open, setOpen] = useState(null);
+  const [edit, setEdit] = useState({ dept_name: '', profile: '' });
+  const [showJson, setShowJson] = useState(false);
+  const load = useCallback(async () => {
+    try { setData(await call('/library')); } catch (e) { setData({ items: [], departments: [], missing: true }); }
+  }, [call]);
+  useEffect(() => { load(); }, [load]);
+  const expand = (it) => {
+    if (open === it.id) { setOpen(null); return; }
+    setOpen(it.id); setShowJson(false); setEdit({ dept_name: it.dept_name || '', profile: it.profile || '' });
+  };
+  const save = async (it, quiet) => {
+    try { await call(`/library/${it.id}`, { method: 'PUT', body: { dept_name: edit.dept_name, profile: edit.profile } }); if (!quiet) toast('Saved'); await load(); return true; } catch (e) { toast(e.message); return false; }
+  };
+  const approve = async (it) => {
+    if (!(await save(it, true))) return;
+    try { await call(`/library/${it.id}/approve`, { method: 'POST' }); toast('Approved: models now use it for this department'); load(); } catch (e) { toast(e.message); }
+  };
+  const remove = async (it) => {
+    if (!window.confirm(`Delete the ${it.status} library entry for ${it.dept_name || it.dept_key}?`)) return;
+    try { await call(`/library/${it.id}`, { method: 'DELETE' }); setOpen(null); load(); } catch (e) { toast(e.message); }
+  };
+  const th = { fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '6px 8px', borderBottom: `1px solid ${c.rule}` };
+  const td = { fontSize: 12.5, padding: '6px 8px', borderBottom: `1px solid ${c.ruleSoft}`, verticalAlign: 'middle' };
+  const srcLabel = { training: 'Training read', 'mac-import': 'Mac Tender QC', manual: 'Manual' };
+  const items = data?.items || [];
+  const goldRows = (g) => (Array.isArray(g?.criteria) ? g.criteria : null);
+  return (
+    <Card pad={false} style={{ marginTop: 10 }}>
+      <div style={{ padding: '14px 16px 6px' }}>
+        <SubHead>Department library</SubHead>
+        <p style={{ fontSize: 12, color: c.ink60, marginTop: -4 }}>
+          One profile (where the criteria are, the usual pattern) and one checked example per department. Training drafts them; after you approve, every AI model that reads this department's documents uses them as reference, so changing models needs no retraining.
+        </p>
+      </div>
+      {!data ? <div style={{ padding: 16 }}>Loading…</div> : data.missing ? (
+        <p style={{ padding: '0 16px 14px', fontSize: 12, color: c.amber }}>This server needs the latest update for the department library.</p>
+      ) : !items.length ? <Empty icon={FileText} title="No department entries yet. Train on a tender, or import the Mac library." /> : (
+        <table className="w-full" style={{ borderCollapse: 'collapse' }}>
+          <thead><tr><th style={th}>Department</th><th style={th}>Status</th><th style={th}>Source</th><th style={th}>Updated</th><th style={th} /></tr></thead>
+          <tbody>
+            {items.map((it) => (
+              <React.Fragment key={it.id}>
+                <tr style={{ cursor: 'pointer' }} onClick={() => expand(it)}>
+                  <td style={td}><div className="flex items-center gap-1.5">{open === it.id ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<span style={{ fontWeight: 500 }}>{it.dept_name || it.dept_key}</span></div><Mono style={{ fontSize: 10.5, color: c.ink40, marginLeft: 20 }}>{it.dept_key}</Mono></td>
+                  <td style={td}><Pill state={it.status === 'approved' ? 'ok' : 'warn'}>{it.status === 'approved' ? 'Approved' : 'Draft'}</Pill></td>
+                  <td style={td}>{srcLabel[it.source] || it.source || '—'}{it.model ? <div style={{ fontSize: 10.5, color: c.ink40 }}>{it.model}</div> : null}</td>
+                  <td style={td}>{it.updated_at ? fmtDateTime(it.updated_at * 1000, { seconds: false }) : '—'}</td>
+                  <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" onClick={(e) => { e?.stopPropagation?.(); expand(it); }}>{open === it.id ? 'Close' : 'Open'}</Btn></td>
+                </tr>
+                {open === it.id && (
+                  <tr>
+                    <td colSpan={5} style={{ ...td, background: c.paper, padding: '12px 16px' }}>
+                      <div className="flex flex-wrap items-end gap-3" style={{ marginBottom: 10 }}>
+                        <FormSlot label="Department (as on the portal)">
+                          <input list={`lib-depts-${it.id}`} value={edit.dept_name} onChange={(e) => setEdit((o) => ({ ...o, dept_name: e.target.value }))} style={{ width: 340, fontFamily: mono, fontSize: 12.5, padding: '5px 8px', outline: 'none', color: c.ink, background: c.card, border: `1px solid ${c.rule}` }} />
+                          <datalist id={`lib-depts-${it.id}`}>{(data.departments || []).map((d) => <option key={d.dept_key} value={d.dept_name} />)}</datalist>
+                        </FormSlot>
+                        <FormSlot>
+                          <Btn size="sm" icon={Check} onClick={() => save(it)}>Save</Btn>
+                          {it.status !== 'approved' && <Btn size="sm" variant="primary" icon={ShieldCheck} onClick={() => approve(it)}>Approve</Btn>}
+                          <Btn size="sm" variant="danger" icon={Trash2} onClick={() => remove(it)}>Delete</Btn>
+                        </FormSlot>
+                      </div>
+                      <p style={{ fontSize: 11.5, color: c.ink60, marginBottom: 8 }}>Match the department name to the one tenders show, so the entry is found (e.g. "CPWD" → "Central Public Works Department").</p>
+                      <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 4 }}>Profile</div>
+                      <textarea value={edit.profile} onChange={(e) => setEdit((o) => ({ ...o, profile: e.target.value }))} rows={8} style={{ width: '100%', fontFamily: mono, fontSize: 12, padding: '6px 8px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, marginBottom: 10 }} />
+                      <div className="flex items-center gap-2" style={{ marginBottom: 4 }}>
+                        <span style={{ fontSize: 13, fontWeight: 500 }}>Gold example</span>
+                        {it.gold?.tender && <Mono style={{ fontSize: 10.5, color: c.ink40 }}>{String(it.gold.tender)}</Mono>}
+                        <Btn size="sm" onClick={() => setShowJson((v) => !v)}>{showJson ? 'Show list' : 'Show JSON'}</Btn>
+                      </div>
+                      {!it.gold ? <p style={{ fontSize: 12, color: c.ink60 }}>No example.</p> : (showJson || !goldRows(it.gold)) ? (
+                        <pre style={{ fontFamily: mono, fontSize: 11, maxHeight: 320, overflow: 'auto', background: c.card, border: `1px solid ${c.rule}`, padding: 8, whiteSpace: 'pre-wrap' }}>{JSON.stringify(it.gold, null, 1)}</pre>
+                      ) : (
+                        <table className="w-full" style={{ borderCollapse: 'collapse', background: c.card }}>
+                          <tbody>
+                            {goldRows(it.gold).map((g, i) => (
+                              <tr key={i}>
+                                <td style={{ ...td, width: 60 }}><Mono>{g.ref}</Mono></td>
+                                <td style={td}><div style={{ fontWeight: 500 }}>{g.subject}</div><div style={{ fontSize: 11.5, color: c.ink60 }}>{g.requirement}</div></td>
+                                <td style={{ ...td, whiteSpace: 'nowrap' }}>{g.threshold_inr_cr ? `₹${g.threshold_inr_cr} Cr` : ''}{g.threshold_count ? ` × ${g.threshold_count}` : ''}{g.period_years ? ` · ${g.period_years} y` : ''}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
   );
 }
 
@@ -4075,7 +4296,7 @@ function ScreenerRecent({ call, onAsk }) {
                 <td style={td}>{WT_LABEL[i.work_type] || i.work_type} <span style={{ fontSize: 10.5, color: c.ink40 }}>({i.source})</span></td>
                 <td style={td}><Mono>{i.verdict || '—'}</Mono></td>
                 <td style={td}>{ago(i.evaluated_at)}</td>
-                {onAsk && <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" icon={MessageSquare} onClick={() => onAsk(i.tender_db_id)}>Ask the agent</Btn></td>}
+                {onAsk && <td style={{ ...td, textAlign: 'right' }}><Btn size="sm" icon={MessageSquare} onClick={() => onAsk(i.tender_db_id, i.tender_id)}>Ask the agent</Btn></td>}
               </tr>
             ))}
           </tbody>
@@ -4386,6 +4607,7 @@ const TAI_TABS = [['overview', 'Overview'], ['providers', 'AI providers'], ['tra
 function TenderAIPanel({ toast, base, adminKey }) {
   const [tab, setTab] = useState('overview');
   const [askId, setAskId] = useState(0);
+  const [askRef, setAskRef] = useState('');
   const a = useBidAgent(base, adminKey, toast);
   const s = useScreener(base, adminKey, toast, tab === 'overview');
   const cfg = a.state.config || {};
@@ -4400,7 +4622,7 @@ function TenderAIPanel({ toast, base, adminKey }) {
     : !a.state.config ? <Card><Empty icon={Loader2} title={a.state.error || 'Loading…'} /></Card> : node);
   const screenerGate = (node) => (s.missing ? <ScreenerMissing onRetry={s.load} />
     : !sc ? <Card><Empty icon={Loader2} title={s.err || 'Loading…'} /></Card> : node);
-  const askAgent = (id) => { setAskId(Number(id) || 0); setTab('ask'); };
+  const askAgent = (id, ref = '') => { setAskId(Number(id) || 0); setAskRef(ref || ''); setTab('ask'); };
   const screenerValue = sc ? (sc.enabled ? (sc.online ? 'Running' : 'No contact') : 'Off') : s.missing ? 'Not installed' : '—';
   const screenerTone = sc?.enabled && sc?.online ? c.seal : c.amber;
 
@@ -4484,7 +4706,7 @@ function TenderAIPanel({ toast, base, adminKey }) {
       {tab === 'employers' && agentGate(<AgentEmployersForms a={a} />)}
 
       {tab === 'ask' && agentGate(cfg.default_chat_model
-        ? <BidAgentConsoleChat base={base} adminKey={adminKey} toast={toast} initialTenderId={askId} bare />
+        ? <BidAgentConsoleChat base={base} adminKey={adminKey} toast={toast} initialTenderId={askId} initialTenderRef={askRef} bare />
         : <Card><Empty icon={Sparkles} title="This server's Bid Agent has no chat yet. Update and deploy the server." /></Card>)}
     </Panel>
   );

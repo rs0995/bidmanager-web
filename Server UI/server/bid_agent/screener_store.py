@@ -4,7 +4,7 @@ The screener itself runs as a separate service (folder ``Tender Screener/``); th
 backend keeps everything it needs and produces:
 
   shared (operator)  screener_rules (scope='global'), screener_rule_evidence,
-                     screener_training, screener_tender_facts
+                     screener_training, screener_tender_facts, screener_library
   per organisation   screener_rules (scope=owner key: overrides), screener_limits
   per user           screener_prefs, screener_results
 
@@ -108,6 +108,22 @@ SCHEMA = [
         PRIMARY KEY (user_id, tender_db_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_screener_results_user ON screener_results(user_id, evaluated_at)",
+    # Department library: a layout profile + a verified ("gold") criteria example per department.
+    # Any model reads the approved one as reference, so switching models needs no retraining.
+    """CREATE TABLE IF NOT EXISTS screener_library (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dept_key TEXT NOT NULL,
+        dept_name TEXT,
+        profile TEXT,
+        gold_json TEXT,
+        status TEXT NOT NULL,
+        source TEXT,
+        source_training_id INTEGER,
+        model TEXT,
+        approved_by TEXT,
+        updated_at REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_screener_library_key ON screener_library(dept_key, status)",
 ]
 
 
@@ -141,6 +157,16 @@ def _training(row) -> dict:
     d = dict(zip(TRAINING_COLS, tuple(row)))
     d["upload"] = _loads(d.pop("upload_json"), None)
     d["result"] = _loads(d.pop("result_json"), None)
+    return d
+
+
+LIBRARY_COLS = ["id", "dept_key", "dept_name", "profile", "gold_json", "status", "source", "source_training_id",
+                "model", "approved_by", "updated_at"]
+
+
+def _library(row) -> dict:
+    d = dict(zip(LIBRARY_COLS, tuple(row)))
+    d["gold"] = _loads(d.pop("gold_json"), None)
     return d
 
 
@@ -318,6 +344,87 @@ class ScreenerStore:
             r = c.execute("SELECT COUNT(*) FROM screener_training WHERE read_at IS NOT NULL AND read_at>=?",
                           (since,)).fetchone()
         return int(r[0] or 0)
+
+    # ----------------------------------------------------------- library
+    def list_library(self, dept_key: Optional[str] = None, status: Optional[str] = None) -> list[dict]:
+        q, args = f"SELECT {', '.join(LIBRARY_COLS)} FROM screener_library WHERE status<>'retired'", []
+        if dept_key is not None:
+            q += " AND dept_key=?"
+            args.append(dept_key)
+        if status:
+            q += " AND status=?"
+            args.append(status)
+        with self.conn() as c:
+            rows = c.execute(q + " ORDER BY dept_key, id", args).fetchall()
+        return [_library(r) for r in rows]
+
+    def get_library(self, entry_id: int) -> Optional[dict]:
+        with self.conn() as c:
+            r = c.execute(f"SELECT {', '.join(LIBRARY_COLS)} FROM screener_library WHERE id=?", (int(entry_id),)).fetchone()
+        return _library(r) if r else None
+
+    def approved_library(self, dept_key: str) -> Optional[dict]:
+        if not dept_key:
+            return None
+        with self.conn() as c:
+            r = c.execute(f"SELECT {', '.join(LIBRARY_COLS)} FROM screener_library WHERE dept_key=? "
+                          "AND status='approved' ORDER BY id DESC", (dept_key,)).fetchone()
+        return _library(r) if r else None
+
+    def save_library_draft(self, entry: dict) -> int:
+        """One draft per department: a new draft replaces the old one (the approved entry is kept)."""
+        now = time.time()
+        vals = (entry["dept_key"], entry.get("dept_name", ""), entry.get("profile", ""),
+                _dumps(entry["gold"]) if entry.get("gold") is not None else None, "draft",
+                entry.get("source", "training"), entry.get("source_training_id"), entry.get("model", ""), now)
+        with self.conn() as c:
+            old = c.execute("SELECT id FROM screener_library WHERE dept_key=? AND status='draft' ORDER BY id DESC",
+                            (entry["dept_key"],)).fetchone()
+            if old:
+                c.execute("UPDATE screener_library SET dept_key=?, dept_name=?, profile=?, gold_json=?, status=?, "
+                          "source=?, source_training_id=?, model=?, updated_at=? WHERE id=?", vals + (int(old[0]),))
+                c.commit()
+                return int(old[0])
+            cur = c.execute("INSERT INTO screener_library (dept_key, dept_name, profile, gold_json, status, source, "
+                            "source_training_id, model, updated_at) VALUES (?,?,?,?,?,?,?,?,?)", vals)
+            c.commit()
+            return int(cur.lastrowid or 0)
+
+    def update_library(self, entry_id: int, **fields) -> Optional[dict]:
+        sets, args = [], []
+        for k, v in fields.items():
+            if k in ("dept_name", "profile"):
+                sets.append(f"{k}=?")
+                args.append(v or "")
+            elif k == "gold":
+                sets.append("gold_json=?")
+                args.append(_dumps(v) if v is not None else None)
+        if sets:
+            sets.append("updated_at=?")
+            args.append(time.time())
+            with self.conn() as c:
+                c.execute(f"UPDATE screener_library SET {', '.join(sets)} WHERE id=?", args + [int(entry_id)])
+                c.commit()
+        return self.get_library(entry_id)
+
+    def approve_library(self, entry_id: int, by: str = "") -> Optional[dict]:
+        entry = self.get_library(entry_id)
+        if not entry:
+            return None
+        with self.conn() as c:
+            # One approved entry per department: the old one is retired.
+            c.execute("UPDATE screener_library SET status='retired', updated_at=? WHERE dept_key=? "
+                      "AND status='approved' AND id<>?", (time.time(), entry["dept_key"], int(entry_id)))
+            c.execute("UPDATE screener_library SET status='approved', approved_by=?, updated_at=? WHERE id=?",
+                      (by, time.time(), int(entry_id)))
+            c.commit()
+        return self.get_library(entry_id)
+
+    def delete_library(self, entry_id: int) -> bool:
+        with self.conn() as c:
+            cur = c.execute("DELETE FROM screener_library WHERE id=?", (int(entry_id),))
+            c.commit()
+            return bool(getattr(cur, "rowcount", 0))
 
     # ----------------------------------------------------- limits / prefs
     def get_limits(self, owner_key: str) -> dict:

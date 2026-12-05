@@ -1,0 +1,32 @@
+----
+2026-12-05 — Scraper jobs + Jobs archive (PC session)
+- BidManagerControl.jsx:
+  - Saved custom jobs: job type "Scrape entire website" (all_organizations=true + every org id, so each run
+    refreshes the org list then scrapes every org).
+  - Editing a saved job: Update / Save as new no longer need a selection (rename works); an empty selection
+    keeps the job's saved orgs/tenders.
+  - Jobs tab: "archive · 30 days" filter (GET /admin/jobs/archive); Failed also lists cleared failed jobs
+    (marked "archived", Retry works).
+- server/app_core.py: new table background_jobs_archive.
+- server/api_server.py: purge + age-out archive finished jobs (30 days); GET /admin/jobs/archive; retry from archive.
+- server/test_job_runtime.py: test for archive + retry. server/API_CHANGES.md §11.
+----
+2026-12-05 — Jobs tab: latest job first (PC session)
+- server/api_server.py: job payloads include createdAt (ms).
+- BidManagerControl.jsx: Jobs tab sorts every view newest first (createdAt, else start/finish time).
+----
+2026-12-05 — Desktop app icon back to the blue one (PC session)
+- electron/package.json: build.icon = assets/icon.png and assets/icon.png in build.files (as before 2026-11-07).
+- electron/main.cjs: BrowserWindow icon = assets/icon.png again.
+----
+2026-12-05 — Saved custom jobs toolbar fits one row (PC session)
+- BidManagerControl.jsx: WeekdayPicker gets a `compact` mode (one-letter days, joined strip, input height); the saved-jobs
+  toolbar uses it and narrower fields (owner 110, name 160, type 150 "Selected orgs"/"Entire website", every 56, unit 90).
+----
+2026-12-05 — Try the agent by tender ID; Training set alignment (PC session)
+- server/bid_agent/server_routes.py (+ mirror bid_agent_server/bid_agent/server_routes.py, kept identical):
+  GET /admin/bid-agent/tender-lookup?tender_id=… → {items:[{id,tender_id,title,org_chain,closing_date,website}]}.
+- BidManagerControl.jsx: FormSlot (label line + 36px centred control line, no underline); BidAgentConsoleChat asks for
+  the tender ID, looks it up, opens the chat (picker if several portals); Ask the agent passes the tender ID;
+  ScreenerTraining rows use FormSlot (Save limit / Search / Upload sit beside their fields).
+- Note: CHANGELOG_PENDING.txt was emptied by the 1.0.24 installer build (notes moved to installer/archive/CHANGELOG.txt).

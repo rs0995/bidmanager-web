@@ -42,6 +42,20 @@ The operator adds **training tenders** in the console (Tender Screener → Ruleb
 5. When new training tenders disagree with an approved rule, a "Changed?" proposal appears for
    review.
 
+Department and value can be left blank on upload: the read takes the department from the
+documents' employer and the value from the first pages ("estimated cost…").
+
+### Department library (works with any model)
+Each good read also drafts its department's **library entry** on the server:
+- a short **profile**: where the criteria are and the usual pattern;
+- a **gold** example: the criteria read from that tender.
+
+Once you approve an entry in the console (Training → Department library), every model that
+reads that department's documents gets it as reference text: Claude, Gemini, Groq, Ollama.
+This applies both to the rulebook reader and to the Bid Agent, so switching models needs no
+retraining. The Mac Tender QC library (`Tenders/library/<DEPT>/profile.md + gold.json`) can be
+loaded as drafts with `deploy/oci/import_screener_library.py`.
+
 ## Running
 - **On the server:** `deploy/oci/compose.yaml` builds this folder.
   1. Create the key in the console (**Tender Screener → Screener key → Create**).

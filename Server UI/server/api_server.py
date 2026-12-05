@@ -2539,12 +2539,35 @@ def _queue_limit() -> int:
         return 25
 
 
+_JOB_ARCHIVE_DAYS = 30
+
+
+def _archive_finished_jobs(conn, where_sql: str, params: tuple | list = ()) -> None:
+    """Copy finished background_jobs rows matching `where_sql` into
+    background_jobs_archive (kept _JOB_ARCHIVE_DAYS) before they are deleted.
+    `where_sql` must be a WHERE condition on background_jobs (no alias)."""
+    now = time.time()
+    conn.execute(
+        "INSERT INTO background_jobs_archive "
+        "(id,status,action,payload_json,error,created_at,started_at,finished_at,archived_at) "
+        "SELECT id,status,action,payload_json,error,created_at,started_at,finished_at,? "
+        f"FROM background_jobs WHERE status IN ('completed','failed','cancelled') AND ({where_sql}) "
+        "ON CONFLICT(id) DO NOTHING",
+        (now, *params),
+    )
+    conn.execute(
+        "DELETE FROM background_jobs_archive WHERE COALESCE(finished_at,archived_at)<?",
+        (now - _JOB_ARCHIVE_DAYS * 86400,),
+    )
+
+
 def _cleanup_expired_jobs() -> int:
     try:
         history_days = max(1, min(90, int(os.getenv("BIDMANAGER_JOB_HISTORY_DAYS", "7"))))
     except Exception:
         history_days = 7
     cutoff = time.time() - (history_days * 86400)
+    expired_ids: list[str] = []
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id FROM background_jobs "
@@ -2555,6 +2578,7 @@ def _cleanup_expired_jobs() -> int:
         expired_ids = [str(row[0]) for row in rows]
         if expired_ids:
             placeholders = ",".join("?" for _ in expired_ids)
+            _archive_finished_jobs(conn, f"id IN ({placeholders})", expired_ids)
             conn.execute(
                 f"DELETE FROM captcha_requests WHERE job_id IN ({placeholders})",
                 expired_ids,
@@ -6547,6 +6571,7 @@ def _admin_job_payload(
         "tenderId": tender_id_display,
         "portal": portal,
         "startedAt": int(started_at * 1000) if started_at else None,
+        "createdAt": int(float(job.get("created_at") or 0) * 1000) or None,
         "progress": 100 if status == "done" else 0,
         "error": job.get("error", ""),
         "logs": job.get("logs", []),
@@ -7129,6 +7154,15 @@ def admin_retry_job(job_id: str, _auth: None = Depends(require_admin_key)):
     with _job_lock:
         job = dict(_jobs.get(job_id) or {})
     if not job:
+        # A cleared job can still be retried from Jobs > Archive / Failed.
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT status,action,payload_json FROM background_jobs_archive WHERE id=?",
+                (job_id,),
+            ).fetchone()
+        if row:
+            job = {"status": row[0], "action": row[1], "payload": _json_load(row[2], {})}
+    if not job:
         raise HTTPException(404, "Job not found")
     if job.get("status") not in {"failed", "cancelled"}:
         raise HTTPException(409, "Only failed or cancelled jobs can be retried.")
@@ -7144,6 +7178,8 @@ def admin_purge_jobs(_auth: None = Depends(require_admin_key)):
                 del _jobs[job_id]
                 removed += 1
     with get_db() as conn:
+        # "Clear finished" keeps a copy in the 30-day archive (Jobs > Archive).
+        _archive_finished_jobs(conn, "1=1")
         conn.execute(
             "DELETE FROM captcha_requests WHERE job_id IN "
             "(SELECT id FROM background_jobs WHERE status IN ('completed','failed','cancelled'))"
@@ -7151,6 +7187,43 @@ def admin_purge_jobs(_auth: None = Depends(require_admin_key)):
         conn.execute("DELETE FROM background_jobs WHERE status IN ('completed','failed','cancelled')")
         conn.commit()
     return {"ok": True, "removed": removed}
+
+
+@app.get("/admin/jobs/archive")
+def admin_jobs_archive(
+    days: int = Query(_JOB_ARCHIVE_DAYS, ge=1, le=_JOB_ARCHIVE_DAYS),
+    _auth: None = Depends(require_admin_key),
+):
+    """Finished jobs cleared from the queue in the last `days` days, newest first."""
+    cutoff = time.time() - days * 86400
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id,status,action,payload_json,error,created_at,started_at,finished_at,archived_at "
+            "FROM background_jobs_archive WHERE COALESCE(finished_at,archived_at)>=? "
+            "ORDER BY COALESCE(finished_at,archived_at) DESC LIMIT 2000",
+            (cutoff,),
+        ).fetchall()
+    jobs = []
+    for row in rows:
+        payload = _json_load(row[3], {})
+        jobs.append((str(row[0]), {
+            "status": row[1], "action": row[2], "payload": payload, "error": row[4] or "",
+            "logs": [], "created_at": float(row[5] or 0),
+            "started_at": float(row[6]) if row[6] is not None else None,
+            "finished_at": float(row[7]) if row[7] is not None else None,
+            "archived_at": float(row[8] or 0),
+            "website_id": payload.get("website_id"), "tender_id": payload.get("tender_db_id"),
+            "mode": payload.get("mode"),
+        }))
+    website_labels, tender_labels = _admin_job_display_maps([job for _, job in jobs])
+    out = []
+    for job_id, job in jobs:
+        item = _admin_job_payload(job_id, job, website_labels, tender_labels)
+        item["finishedAt"] = int(job["finished_at"] * 1000) if job.get("finished_at") else None
+        item["archivedAt"] = int(job["archived_at"] * 1000)
+        item["archived"] = True
+        out.append(item)
+    return {"days": days, "jobs": out}
 
 
 @app.get("/admin/logs/live")

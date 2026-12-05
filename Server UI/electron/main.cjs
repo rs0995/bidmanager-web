@@ -207,6 +207,7 @@ async function createMainWindow() {
     minWidth: 1000,
     minHeight: 650,
     show: false,
+    icon: path.join(__dirname, "assets", "icon.png"),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),

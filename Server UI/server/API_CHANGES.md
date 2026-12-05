@@ -488,3 +488,35 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
   old `"claude"` mean the same; a row name still pins that one row. `GET /builder` → `readers` starts with
   `{name: "list", label: "AI model list (in order)"}`. Training items read via the list record
   `source_model` as `<row>:<model>` of the row that answered.
+
+## 11. Job archive and whole-website saved jobs (READY 2026-12-05, not deployed yet)
+
+- **Archive:** `POST /admin/jobs/purge` ("Clear finished") now copies finished jobs (`completed`/`failed`/`cancelled`)
+  into a new table `background_jobs_archive` before deleting them. Jobs that age out of the live queue
+  (`BIDMANAGER_JOB_HISTORY_DAYS`, default 7) are archived the same way. The archive keeps 30 days and no logs.
+- `GET /admin/jobs/archive?days=30` (`x-admin-key`, 1–30) → `{days, jobs: [...]}`. Rows use the `/admin/jobs` shape,
+  plus `finishedAt`, `archivedAt` (ms) and `archived: true`. Newest first, at most 2000.
+- `POST /admin/jobs/{id}/retry` also accepts an archived failed/cancelled job id.
+- **Whole-website saved jobs** need no server change: `all_organizations: true` with a non-empty `org_ids` makes
+  each run refresh the org list and then scrape every org (one `fetch_tenders_selected` over all orgs). The
+  console now sends exactly that for its "Scrape entire website" job type. `all_organizations: true` with
+  empty `org_ids` still only refreshes the org list.
+- Apps: the Server Mobile App can show the archive the same way (optional).
+
+### §5 addition: tender lookup by tender ID (READY 2026-12-05, not deployed yet)
+- `GET /admin/bid-agent/tender-lookup?tender_id=<portal tender ID>` (`x-admin-key`) → `{items: [{id, tender_id, title,
+  org_chain, closing_date, website}]}`, exact match ignoring case and outer spaces, newest row first, max 20. 400 when
+  empty. The console's "Try the agent" uses it to open `/admin/bid-agent/tenders/{id}/chat` from a tender ID.
+
+## 12. Department library for any AI model + uploads without department/value (READY 2026-12-06, not deployed yet)
+- **Upload:** `POST /admin/bid-agent/screener/training/upload` takes only `files` and `work_type`. `dept_name` and `value_cr` are optional; a bad value gives 400. Left blank, the read fills them in. The department comes from the employer the reader finds in the documents. The value comes from the first ~15 pages ("estimated cost / tender value / amount put to tender …"). Items still without a department are skipped by the rule builder.
+- **Library:** new table `screener_library`, one entry per department (`dept_key`). Each entry has a layout **profile** (text) and a **gold** example (JSON: the criteria read from a checked tender), with status `draft` or `approved`. There is one approved entry per department (approving retires the old one) and at most one draft.
+- **How entries are made:** every successful training read saves its department's **draft**. The gold is the criteria that were read. The profile is one short AI call that describes the layout; if that call fails, it is the plain outline of the sections.
+- **Use:** only **approved** entries are used. `LibraryLLM` (`openai_compat.py`) adds the profile to every model call and the gold to the criteria call. This applies to the training reader and to the Bid Agent's own document read (department = `org_key_for(employer_from_org_chain(org_chain))`). It is plain prompt text, so it works for every model in the AI list (Ollama included), and switching models needs no retraining. A training read's result has `library_used`.
+- **Routes** (`x-admin-key`, under `/admin/bid-agent/screener`):
+  - `GET /library` returns `{items:[{id,dept_key,dept_name,profile,gold,status,source,source_training_id,model,approved_by,updated_at}], departments:[{dept_key,dept_name}]}` (`departments` = names known from training and rules, used to rename).
+  - `PUT /library/{id}` takes `{dept_name?, profile?, gold?}`; a new `dept_name` recomputes `dept_key`.
+  - `POST /library/{id}/approve`.
+  - `DELETE /library/{id}`.
+  - `POST /library/import` takes a form with `dept_name`, `profile`, `gold` (JSON text) and `source`, and saves a draft.
+- **Mac import:** `deploy/oci/import_screener_library.py` (run with BACKEND_URL and ADMIN_API_KEY) posts each `Tenders/library/<DEPT>/` as a draft. Rename the drafts to the portal's department name before approving.

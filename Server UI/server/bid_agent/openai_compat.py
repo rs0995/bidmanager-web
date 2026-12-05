@@ -177,3 +177,51 @@ class NotedLLM:
         if self._note:
             system = f"{system}\n\nNote from the person who chose this tender: {self._note}"
         return self._inner.json_call(system, content, schema, **kw)
+
+
+LIBRARY_GOLD_CHARS = 6000
+
+
+def library_text(entry, with_gold: bool) -> str:
+    """The department library entry as prompt text (profile, and the gold example if asked)."""
+    if not entry:
+        return ""
+    import json
+
+    out = []
+    profile = (entry.get("profile") or "").strip()
+    if profile:
+        out.append("How this department's tenders are laid out:\n" + profile[:4000])
+    gold = entry.get("gold")
+    if with_gold and gold:
+        raw = json.dumps(gold, ensure_ascii=False, indent=1)
+        if len(raw) > LIBRARY_GOLD_CHARS:
+            raw = raw[:LIBRARY_GOLD_CHARS] + "\n... (example trimmed)"
+        out.append("A checked example of criteria read from an earlier tender of this department:\n" + raw)
+    if not out:
+        return ""
+    name = entry.get("dept_name") or entry.get("dept_key") or "this department"
+    return (f"Reference from earlier tenders of {name}. Use it to find and structure the criteria: "
+            "follow the layout hints, but take every value only from this tender's documents and "
+            "never copy figures from the example.\n\n" + "\n\n".join(out))
+
+
+class LibraryLLM:
+    """Wraps an LLM so its calls carry the approved department library entry: the profile on
+    every call, the gold example on the criteria read. Plain text, so any model can use it."""
+
+    def __init__(self, inner, entry):
+        self._inner = inner
+        self._entry = entry
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def json_call(self, system: str, content, schema: dict, **kw):
+        if self._entry:
+            from .criteria import CRITERIA_SCHEMA
+
+            extra = library_text(self._entry, with_gold=schema is CRITERIA_SCHEMA)
+            if extra:
+                system = f"{system}\n\n{extra}"
+        return self._inner.json_call(system, content, schema, **kw)

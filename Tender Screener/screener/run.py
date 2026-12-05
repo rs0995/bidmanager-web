@@ -229,6 +229,8 @@ class Screener:
         evidence = []
         names = {}
         for item in done:
+            if not item.get("dept_key"):  # uploaded without a department and none found in the documents
+                continue
             result = item.get("result") or {}
             ev = engine.criteria_to_evidence(result.get("criteria") or [], result.get("value_cr") or item.get("value_cr"))
             key = (item["dept_key"], item["work_type"])

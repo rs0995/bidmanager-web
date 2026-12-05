@@ -1380,6 +1380,20 @@ def _init_db_schema(conn):
         "ON background_jobs(dedupe_key) "
         "WHERE dedupe_key IS NOT NULL AND TRIM(dedupe_key)!='' AND status IN ('queued','running')"
     )
+    # Finished jobs the operator cleared (or that aged out of the live queue),
+    # kept 30 days for the console's Jobs > Archive view. No logs, to stay small.
+    c.execute('''CREATE TABLE IF NOT EXISTS background_jobs_archive (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        error TEXT,
+        created_at REAL NOT NULL,
+        started_at REAL,
+        finished_at REAL,
+        archived_at REAL NOT NULL
+    )''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_background_jobs_archive_archived ON background_jobs_archive(archived_at)")
     c.execute('''CREATE TABLE IF NOT EXISTS saved_custom_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_name TEXT NOT NULL,

@@ -468,6 +468,57 @@ class DurableJobRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_clear_finished_archives_jobs_and_failed_ones_can_retry(self):
+        with tempfile.TemporaryDirectory(prefix="bidmanager-job-test-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                """
+                import time
+                import api_server as api
+
+                def wait_for(job_id, timeout=8):
+                    deadline = time.time() + timeout
+                    while time.time() < deadline:
+                        with api._job_lock:
+                            status = api._jobs[job_id]['status']
+                        if status in {'completed', 'failed'}:
+                            return status
+                        time.sleep(0.05)
+                    raise AssertionError((job_id, status))
+
+                def boom(_website_id):
+                    raise RuntimeError('portal down')
+
+                api.core.ScraperBackend.fetch_organisations_logic = staticmethod(boom)
+                bad = api._enqueue_job('fetch_organisations', {'website_id': 1})['job_id']
+                assert wait_for(bad) == 'failed'
+                api.core.ScraperBackend.fetch_organisations_logic = staticmethod(lambda _w: True)
+                api.core.ScraperBackend.set_setting('dedupe_by_tender_id', 'false')
+                good = api._enqueue_job('fetch_organisations', {'website_id': 2})['job_id']
+                assert wait_for(good) == 'completed'
+
+                api.admin_purge_jobs(None)
+                live = {j['id'] for j in api.admin_jobs('', None)['jobs']}
+                assert bad not in live and good not in live, live
+                arch = {j['id']: j for j in api.admin_jobs_archive(30, None)['jobs']}
+                assert arch[bad]['status'] == 'failed' and arch[bad]['archived'], arch
+                assert arch[good]['status'] == 'done', arch
+                assert 'portal down' in arch[bad]['error'], arch[bad]
+
+                # Clearing again does not duplicate or fail.
+                api.admin_purge_jobs(None)
+                assert len(api.admin_jobs_archive(30, None)['jobs']) == 2
+
+                # A cleared failed job can still be retried.
+                again = api.admin_retry_job(bad, None)['job_id']
+                assert wait_for(again) == 'completed'
+                api._scheduler_stop.set()
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
