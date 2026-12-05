@@ -1,4 +1,3 @@
-Bid Agent and Tender Screener merged into one "Tender AI" tab (Overview, AI providers, Training, Tenders for you with "Ask the agent", Employers & forms, Try the agent).
 ----
 2026-11-24 10:02  Tender lists sort by value and EMD across all tenders on the server (not just the loaded page), with tenders without a value last; the server can also filter by a value range.
 ----
