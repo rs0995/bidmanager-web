@@ -7,6 +7,7 @@ from typing import Any, Iterable, Optional
 
 ID_TABLES = {
     "auto_archive_runs",
+    "bid_agent_learnings",
     "checklist_items",
     "checklist_template_item_files",
     "checklist_template_items",
@@ -22,6 +23,10 @@ ID_TABLES = {
     "organizations",
     "projects",
     "saved_custom_jobs",
+    "screener_library",
+    "screener_rule_evidence",
+    "screener_rules",
+    "screener_training",
     "tenders",
     "websites",
 }

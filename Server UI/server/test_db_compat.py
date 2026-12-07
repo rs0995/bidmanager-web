@@ -98,6 +98,14 @@ class PostgresCompatibilityTests(unittest.TestCase):
         self.assertTrue(returning)
         self.assertTrue(insert.endswith("RETURNING id"))
 
+    def test_bid_agent_inserts_return_their_id(self):
+        # Routes return the new row by id; without RETURNING id, lastrowid is None on Postgres.
+        for table in ("screener_rules", "screener_rule_evidence", "screener_training",
+                      "screener_library", "bid_agent_learnings"):
+            insert, returning = db_compat._translate_sql(f"INSERT INTO {table} (a) VALUES (?)")
+            self.assertTrue(returning, table)
+            self.assertTrue(insert.endswith("RETURNING id"), table)
+
     def test_pragma_is_a_safe_noop_in_postgres_mode(self):
         raw = _RawCursor()
         cursor = db_compat.PostgresCursor(raw)
