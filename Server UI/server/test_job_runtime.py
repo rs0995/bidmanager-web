@@ -329,7 +329,7 @@ class DurableJobRuntimeTests(unittest.TestCase):
                 timeout_job = {
                     'status':'queued','action':'fetch_organisations','payload':{'website_id':1},
                     'result':None,'error':'','logs':[],'progress':0,
-                    'created_at':time.time()-120,'started_at':None,
+                    'created_at':time.time()-120,'started_at':time.time()-120,
                     'finished_at':None,'heartbeat_at':time.time()-120,
                     'cancel_requested':False,'attempt_count':0,'worker_id':'',
                     'website_id':1,'tender_id':None,'mode':None,
@@ -345,6 +345,30 @@ class DurableJobRuntimeTests(unittest.TestCase):
                     ).fetchone()
                 assert timeout_row[0] == 'cancelled'
                 assert 'configured 1-minute lifetime' in timeout_row[1]
+
+                # job_ttl_minutes caps RUNNING time only. A job still queued is
+                # held to job_queue_ttl_minutes instead, so a backlog is not
+                # reaped before it ever gets a worker.
+                queued_id = 'job_queued_ttl_test'
+                queued_job = dict(timeout_job)
+                queued_job.update(
+                    id=queued_id, status='queued', started_at=None,
+                    finished_at=None, cancel_requested=False, error='',
+                )
+                with api._job_lock:
+                    api._jobs[queued_id] = queued_job
+                api._persist_job(queued_id, queued_job)
+                api.core.ScraperBackend.set_setting('job_queue_ttl_minutes', '720')
+                assert api._job_cancel_requested(queued_id) is False, 'queued job reaped by the runtime cap'
+                api.core.ScraperBackend.set_setting('job_queue_ttl_minutes', '1')
+                assert api._job_cancel_requested(queued_id) is True
+                with api.get_db() as conn:
+                    queued_row = conn.execute(
+                        'SELECT status,error FROM background_jobs WHERE id=?', (queued_id,)
+                    ).fetchone()
+                assert queued_row[0] == 'cancelled'
+                assert 'never started' in queued_row[1], queued_row[1]
+                api.core.ScraperBackend.set_setting('job_queue_ttl_minutes', '720')
 
                 old_id = 'job_expired_test'
                 old = {
@@ -514,6 +538,149 @@ class DurableJobRuntimeTests(unittest.TestCase):
                 again = api.admin_retry_job(bad, None)['job_id']
                 assert wait_for(again) == 'completed'
                 api._scheduler_stop.set()
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_scheduled_job_starved_in_the_queue_is_retried_not_counted_as_run(self):
+        # A scheduled job cancelled before it ever got a worker must not consume
+        # its interval: next_run_at is pulled back to a retry today, and
+        # last_run_at stays put because nothing actually ran.
+        with tempfile.TemporaryDirectory(prefix="bidmanager-starved-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                """
+                import time
+                import api_server as api
+                api._scheduler_stop.set()
+
+                now = time.time()
+                stale_last_run = now - 3 * 86400
+                with api.get_db() as conn:
+                    conn.execute("INSERT INTO websites (name,url,status_url) VALUES ('Portal Z','https://z.example','')")
+                    wid = conn.execute("SELECT id FROM websites WHERE name='Portal Z'").fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO saved_custom_jobs (owner_name,name,website_id,job_type,"
+                        "org_ids_json,tender_ids_json,all_organizations,all_tenders,download_mode,"
+                        "schedule_enabled,schedule_mode,interval_minutes,scheduled_for_at,"
+                        "next_run_at,last_run_at,last_job_id,created_by,created_at,updated_at,run_days) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ('(bookmarks)', 'Bookmarks Z', wid, 'scrape', '[1]', '[]', 0, 0, 'full',
+                         1, 'interval', 1440, 0, now + 86400, stale_last_run, 'job_starved',
+                         'user', now, now, 'mon,tue,wed,thu,fri,sat,sun'),
+                    )
+                    conn.commit()
+
+                # No downtime, every weekday allowed -> the retry slot is simply "soon".
+                for key, value in (('scheduler_downtime_from',''), ('scheduler_downtime_to',''),
+                                   ('scheduler_downtime_days',''), ('job_queue_ttl_minutes','1')):
+                    api.core.ScraperBackend.set_setting(key, value)
+
+                job = {
+                    'id':'job_starved','status':'queued','action':'fetch_tenders_selected',
+                    'payload':{'website_id':wid},'result':None,'error':'','logs':[],'progress':0,
+                    'created_at':now - 10*3600,'started_at':None,'finished_at':None,
+                    'heartbeat_at':now - 10*3600,'cancel_requested':False,'attempt_count':0,
+                    'worker_id':'','website_id':wid,'tender_id':None,'mode':None,
+                }
+                with api._job_lock:
+                    api._jobs['job_starved'] = job
+                api._persist_job('job_starved', job)
+
+                before = time.time()
+                api._run_job('job_starved')   # returns early: never acquires a slot
+
+                with api.get_db() as conn:
+                    next_run, last_run = conn.execute(
+                        "SELECT next_run_at,last_run_at FROM saved_custom_jobs WHERE last_job_id='job_starved'"
+                    ).fetchone()
+                    status, error = conn.execute(
+                        "SELECT status,error FROM background_jobs WHERE id='job_starved'"
+                    ).fetchone()
+
+                assert status == 'cancelled', status
+                assert 'never started' in error, error
+                # Pulled back to the ~15 minute retry, not left a day out.
+                expected = before + api._STARVED_JOB_RETRY_SECONDS
+                assert expected - 60 <= next_run <= expected + 60, (next_run, expected)
+                # Nothing ran, so the last successful run is untouched.
+                assert abs(last_run - stale_last_run) < 1, (last_run, stale_last_run)
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_consolidated_pass_serves_the_longest_waiting_website_first(self):
+        # With max_concurrent_sessions=1 whoever is queued first wins the slot,
+        # so the website that has gone longest without a run must be enqueued
+        # first -- regardless of its website id.
+        with tempfile.TemporaryDirectory(prefix="bidmanager-fairness-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                """
+                import json
+                import time
+                import api_server as api
+                api._scheduler_stop.set()
+
+                now = time.time()
+                with api.get_db() as conn:
+                    ids = {}
+                    # 'Y' gets the LOWER website id but ran an hour ago;
+                    # 'Z' gets the HIGHER id and has not run for 10 days.
+                    for label, last_run in (('Y', now - 3600), ('Z', now - 10 * 86400)):
+                        conn.execute(
+                            "INSERT INTO websites (name,url,status_url) VALUES (?,?,'')",
+                            ('Portal ' + label, 'https://%s.example' % label.lower()),
+                        )
+                        wid = conn.execute(
+                            "SELECT id FROM websites WHERE name=?", ('Portal ' + label,)
+                        ).fetchone()[0]
+                        conn.execute(
+                            "INSERT INTO organizations (website_id,name,tender_count,tenders_url) "
+                            "VALUES (?,?,1,'https://x.test')", (wid, 'Org ' + label),
+                        )
+                        oid = conn.execute(
+                            "SELECT id FROM organizations WHERE name=?", ('Org ' + label,)
+                        ).fetchone()[0]
+                        conn.execute(
+                            "INSERT INTO saved_custom_jobs (owner_name,name,website_id,job_type,"
+                            "org_ids_json,tender_ids_json,all_organizations,all_tenders,download_mode,"
+                            "schedule_enabled,schedule_mode,interval_minutes,scheduled_for_at,"
+                            "next_run_at,last_run_at,created_by,created_at,updated_at,run_days) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            ('(bookmarks)', 'Bookmarks ' + label, wid, 'scrape',
+                             json.dumps([oid]), '[]', 0, 0, 'full', 1, 'interval', 1440,
+                             0, now - 60, last_run, 'user', now, now,
+                             'mon,tue,wed,thu,fri,sat,sun'),
+                        )
+                        ids[label] = wid
+                    conn.commit()
+                assert ids['Y'] < ids['Z'], ids
+
+                for key, value in (('scheduler_downtime_from',''), ('scheduler_downtime_to',''),
+                                   ('scheduler_downtime_days',''), ('schedule_enabled','true')):
+                    api.core.ScraperBackend.set_setting(key, value)
+
+                order = []
+                def fake_enqueue(action, payload=None):
+                    order.append(int((payload or {}).get('website_id')))
+                    return {'job_id': 'job_%d' % len(order), 'status': 'queued', 'created': True}
+                api._enqueue_job = fake_enqueue
+
+                # The scheduler thread claims the lease during import; drop it so
+                # this pass is the one that runs.
+                with api.get_db() as conn:
+                    conn.execute("DELETE FROM scheduler_leases")
+                    conn.commit()
+
+                api._run_consolidated_scrape_pass()
+
+                assert order, 'nothing was enqueued'
+                assert order[0] == ids['Z'], (order, ids)
                 api._job_executor.shutdown(wait=True, cancel_futures=True)
                 """,
             )

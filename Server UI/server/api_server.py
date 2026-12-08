@@ -2171,6 +2171,15 @@ def _update_job(job_id: str, **changes) -> Optional[dict]:
     return snapshot
 
 
+def _job_ttl_seconds(setting_key: str, default_minutes: int) -> int:
+    """A job-lifetime setting in seconds, clamped to 1 minute .. 7 days."""
+    try:
+        minutes = int(core.ScraperBackend.get_setting(setting_key, str(default_minutes)))
+    except Exception:
+        minutes = default_minutes
+    return max(60, min(604800, minutes * 60))
+
+
 def _job_cancel_requested(job_id: str) -> bool:
     now = time.time()
     timed_out_snapshot = None
@@ -2180,20 +2189,38 @@ def _job_cancel_requested(job_id: str) -> bool:
             return True
         if job.get("cancel_requested") or job.get("status") == "cancelled":
             return True
-        try:
-            ttl_seconds = max(
-                60, min(604800, int(core.ScraperBackend.get_setting("job_ttl_minutes", "45")) * 60)
+        # job_ttl_minutes caps how long a job may RUN. A job still waiting its
+        # turn has not spent any of that budget, so queueing is capped separately
+        # by job_queue_ttl_minutes. Charging queue time against the runtime cap
+        # used to reap whatever was last in line: when the downtime window lifts
+        # every website comes due in the same pass, and with
+        # max_concurrent_sessions=1 the tail of that backlog was cancelled
+        # unstarted 45 minutes later, every single day.
+        started_at = job.get("started_at")
+        if started_at:
+            ttl_seconds = _job_ttl_seconds("job_ttl_minutes", 45)
+            age_from = float(started_at)
+            reason = f"Job exceeded its configured {ttl_seconds // 60}-minute lifetime."
+            never_started = False
+        else:
+            ttl_seconds = _job_ttl_seconds("job_queue_ttl_minutes", 720)
+            age_from = float(job.get("created_at") or now)
+            reason = (
+                "Job never started: it waited in the queue longer than the "
+                f"configured {ttl_seconds // 60} minutes."
             )
-        except Exception:
-            ttl_seconds = 45 * 60
-        age_from = float(job.get("started_at") or job.get("created_at") or now)
+            never_started = True
         if now - age_from >= ttl_seconds:
             job.update(
                 status="cancelled",
                 cancel_requested=True,
-                error=f"Job exceeded its configured {ttl_seconds // 60}-minute lifetime.",
+                error=reason,
                 finished_at=now,
                 heartbeat_at=now,
+                # In-memory only (not a background_jobs column): tells _run_job's
+                # early-return paths to re-arm the schedule instead of letting a
+                # starved run count as this interval's run.
+                never_started=never_started,
             )
             timed_out_snapshot = dict(job)
         last_poll = float(_job_cancel_poll_at.get(job_id) or 0.0)
@@ -2378,6 +2405,9 @@ def _requeue_or_fail_job(job_id: str, error_message: str, logs: list[str]) -> bo
             heartbeat_at=time.time(),
             cancel_requested=False,
             worker_id="",
+            # Back in the queue: the next attempt gets a fresh queue-wait budget
+            # and must not inherit a stale starvation flag.
+            never_started=False,
         )
         return True
     _update_job(
@@ -2420,8 +2450,10 @@ def _run_job(job_id: str):
     with _job_lock:
         initial = dict(_jobs.get(job_id) or {})
     if not initial or _job_cancel_requested(job_id):
+        _rearm_if_never_started(job_id)
         return
     if not _acquire_execution_slot(job_id):
+        _rearm_if_never_started(job_id)
         return
     if not _claim_job(job_id, initial):
         _release_execution_slot()
@@ -3123,6 +3155,58 @@ def _touch_saved_job_last_run(job_id: str, ts: float) -> None:
         pass
 
 
+_STARVED_JOB_RETRY_SECONDS = 15 * 60
+
+
+def _rearm_starved_saved_jobs(job_id: str, now: float) -> None:
+    """A scheduled job cancelled before it ever started never actually ran, so
+    its interval must not count as spent. _advance_saved_custom_job_schedule()
+    moved next_run_at on when the job was CREATED, which would leave a starved
+    run looking like a completed one until tomorrow; pull it back to a retry
+    shortly from now instead. _schedule_slot() keeps that retry out of the
+    downtime window and off non-run days, rolling it to the next allowed day if
+    nothing is left today. last_run_at is deliberately untouched: nothing ran."""
+    jid = str(job_id or "").strip()
+    if not jid:
+        return
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT id,run_days,next_run_at FROM saved_custom_jobs "
+                "WHERE schedule_enabled=1 AND schedule_mode='interval' AND ("
+                "last_job_id=? OR last_job_id LIKE ? OR last_job_id LIKE ? OR last_job_id LIKE ?)",
+                (jid, jid + ",%", "%," + jid, "%," + jid + ",%"),
+            ).fetchall()
+            for saved_id, run_days_text, next_run_at in rows:
+                retry_at = _schedule_slot(
+                    now + _STARVED_JOB_RETRY_SECONDS, _run_days_from_text(run_days_text)
+                )
+                # Never push a schedule further out than it already is.
+                if float(next_run_at or 0) > 0 and retry_at >= float(next_run_at or 0):
+                    continue
+                conn.execute(
+                    "UPDATE saved_custom_jobs SET next_run_at=?,updated_at=? WHERE id=?",
+                    (retry_at, now, int(saved_id)),
+                )
+                _append_live_log(
+                    f"Saved job {int(saved_id)} never got a worker; retrying it at "
+                    f"{datetime.fromtimestamp(retry_at, _IST):%H:%M} IST."
+                )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _rearm_if_never_started(job_id: str) -> None:
+    """Re-arm the schedule when _job_cancel_requested() reaped this job while it
+    was still queued. An operator cancel does not set never_started, so a
+    deliberate cancel is still honoured."""
+    with _job_lock:
+        job = dict(_jobs.get(job_id) or {})
+    if job.get("never_started"):
+        _rearm_starved_saved_jobs(job_id, time.time())
+
+
 def _advance_saved_custom_job_schedule(
     saved_job_id: int, now: float, job_id: str
 ) -> None:
@@ -3267,7 +3351,23 @@ def _run_consolidated_scrape_pass() -> int:
                 if rolled_forward:
                     conn.commit()
 
-        for website_id in set(website_scrape_orgs) | website_all_orgs:
+            # Serve the website that has gone longest without a successful run
+            # first. Iterating the raw set put the lowest website id first every
+            # time (small ints hash to themselves), so with
+            # max_concurrent_sessions=1 the highest-numbered site was always last
+            # in the queue and could be starved indefinitely.
+            last_run_by_website = {
+                int(row[0]): float(row[1] or 0)
+                for row in conn.execute(
+                    "SELECT website_id,MIN(COALESCE(last_run_at,0)) FROM saved_custom_jobs "
+                    "WHERE schedule_enabled=1 GROUP BY website_id"
+                ).fetchall()
+            }
+
+        def _starvation_order(website_id: int) -> tuple:
+            return (last_run_by_website.get(int(website_id), 0.0), int(website_id))
+
+        for website_id in sorted(set(website_scrape_orgs) | website_all_orgs, key=_starvation_order):
             planned: list[tuple[str, dict]] = []
             if website_id in website_all_orgs:
                 # "Whole website" saved job = refresh the organization list and
@@ -5980,6 +6080,10 @@ ADMIN_CONFIG_KEYS = {
     "signed_url_ttl_min": "15",
     "dedupe_by_tender_id": "true",
     "job_ttl_minutes": "45",
+    # How long a job may sit QUEUED before it is given up on. Much larger than
+    # job_ttl_minutes (which caps running time) so a backlog drains instead of
+    # being reaped unstarted; 720 min fits inside a 10:00-21:30 scrape window.
+    "job_queue_ttl_minutes": "720",
     "max_queue_depth": "25",
     "poll_interval_ms": "1200",
     "read_only_mode": "false",

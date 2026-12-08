@@ -1,3 +1,5 @@
 ----
 2026-12-06 00:44 Tender AI training: upload needs only the documents; department and tender value are optional and are read from the documents.
 2026-12-06 00:44 New Department library (Training tab): each department gets a profile and a checked example. Training drafts them, you approve them, and then every AI model (Ollama included) uses them, so switching models needs no retraining. The Mac Tender QC library can be imported.
+----
+2026-12-08 15:05 Daily schedules no longer get lost in the queue. When the pause window lifted, every website came due at once and only one can run at a time, so the sites at the back were dropped 45 minutes later without ever starting - and the schedule still moved on as if they had run. Waiting in the queue now has its own, much longer limit ("Give up on a queued job after"), a job that never started is retried the same day instead of waiting for tomorrow, and the site that has gone longest without a run goes first.

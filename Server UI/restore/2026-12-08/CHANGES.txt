@@ -4,3 +4,11 @@
   server/app_core.py: PORTAL_NGGEPNIC + _nggepnic(); dispatch in fetch_organisations_logic; "not ported yet" branches for tender/status/results/refresh/download; one-time migration (nggepnic_eprocure_v1) moves the eprocure.gov.in row only
   server/api_server.py: add-website detects nggepnic from /nggepnic URLs
   server/API_CHANGES.md section 13; new test_nggepnic.py (10 tests). Full suite 371 passed. Not deployed.
+----
+2026-12-08 15:05  OCI Server Manager (Mac): fix daily schedules being starved in the job queue (nProcure Gujarat never ran)
+  Diagnosis: downtime (21:30-10:00 + Sun) holds everything, so at 10:00 all 5 websites come due in one pass (~10 jobs); with max_concurrent_sessions=1 only one runs, and job_ttl_minutes was measured from started_at OR created_at, so the rest were cancelled unstarted 45 min later. next_run_at advances when a job is CREATED, so the starved run silently counted as the day's run. nProcure (highest website id) was always last in the queue.
+  server/api_server.py: new _job_ttl_seconds() helper; _job_cancel_requested() now caps RUNNING time by job_ttl_minutes (from started_at) and QUEUE time by the new job_queue_ttl_minutes (default 720), with its own "never started" message and an in-memory never_started flag
+  server/api_server.py: new _rearm_starved_saved_jobs() + _rearm_if_never_started(), called from _run_job's early-return paths -- a job cancelled before it ever started pulls next_run_at back to a ~15 min retry (via _schedule_slot, so downtime/run_days still apply) and leaves last_run_at alone. An operator cancel does not set never_started, so it is still honoured.
+  server/api_server.py: _run_consolidated_scrape_pass() now enqueues websites oldest-last_run_at first instead of iterating a set (which put the lowest website id first every time)
+  BidManagerControl.jsx: Job queue group gains "Give up on a queued job after"; existing field relabelled "Abandon a running job after" with a hint that it counts from start
+  test_job_runtime.py: TTL test split into running vs queued cases, plus 2 new tests (starved job is retried and not counted as run; longest-waiting website is served first). Full suite 373 passed. Not deployed.

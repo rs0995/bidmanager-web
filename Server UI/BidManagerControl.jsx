@@ -89,6 +89,7 @@ const DEFAULT_CONFIG = {
   signed_url_ttl_min: 15,
   dedupe_by_tender_id: true,
   job_ttl_minutes: 45,
+  job_queue_ttl_minutes: 720,
   max_queue_depth: 25,
   poll_interval_ms: 1200,
   read_only_mode: false,
@@ -1248,8 +1249,11 @@ function ConfigPanel({ toast, env, base, adminKey, setBase, dbUrl, setDbUrl, sto
             <Field label="Skip tenders already in the queue" hint="Stops two sessions opening for the same tender ID" dirty={isDirty('dedupe_by_tender_id')}>
               <Toggle checked={draft.dedupe_by_tender_id} onChange={(v) => set('dedupe_by_tender_id', v)} />
             </Field>
-            <Field label="Abandon a job after" dirty={isDirty('job_ttl_minutes')}>
+            <Field label="Abandon a running job after" hint="Counts from the moment the job starts, not from when it was queued" dirty={isDirty('job_ttl_minutes')}>
               <NumIn value={draft.job_ttl_minutes} onChange={(v) => set('job_ttl_minutes', v)} suffix="min" />
+            </Field>
+            <Field label="Give up on a queued job after" hint="How long a job may wait for a free session. Keep well above the running limit so a backlog drains instead of being dropped unstarted" dirty={isDirty('job_queue_ttl_minutes')}>
+              <NumIn value={draft.job_queue_ttl_minutes} onChange={(v) => set('job_queue_ttl_minutes', v)} suffix="min" step={30} />
             </Field>
             <Field label="Queue depth limit" dirty={isDirty('max_queue_depth')}>
               <NumIn value={draft.max_queue_depth} onChange={(v) => set('max_queue_depth', v)} />
