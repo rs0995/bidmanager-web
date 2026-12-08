@@ -24,10 +24,13 @@ if ROOT not in sys.path:
 
 
 def _log_startup(message: str) -> None:
-    log_dir = os.path.join(
-        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-        "BidManagerControl",
-    )
+    if sys.platform == "darwin":
+        log_dir = os.path.join(os.path.expanduser("~"), "Library", "Logs", "BidManagerControl")
+    else:
+        log_dir = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+            "BidManagerControl",
+        )
     try:
         os.makedirs(log_dir, exist_ok=True)
         with open(os.path.join(log_dir, "admin-backend-startup.log"), "a", encoding="utf-8") as log_file:

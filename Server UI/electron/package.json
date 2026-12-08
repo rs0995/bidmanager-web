@@ -6,7 +6,8 @@
   "main": "main.cjs",
   "scripts": {
     "electron:dev": "concurrently -k \"npm --prefix .. run dev\" \"wait-on http-get://127.0.0.1:5174 && cross-env ELECTRON_DEV=1 ELECTRON_RENDERER_URL=http://127.0.0.1:5174 BIDMANAGER_PORT=8090 electron .\"",
-    "electron:dist": "electron-builder --win nsis"
+    "electron:dist": "electron-builder --win nsis",
+    "electron:dist:mac": "electron-builder --mac dmg --arm64"
   },
   "devDependencies": {
     "concurrently": "9.2.1",
@@ -49,6 +50,17 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": true
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.business",
+      "artifactName": "BidManagerControl-${version}-mac-${arch}.${ext}",
+      "identity": null
+    },
+    "dmg": {
+      "title": "BidManager Control ${version}"
     }
   }
 }

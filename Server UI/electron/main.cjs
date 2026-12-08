@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, net, protocol } = require("electron");
+const { app, BrowserWindow, Menu, dialog, net, protocol } = require("electron");
 const { spawn } = require("child_process");
 const { randomUUID } = require("crypto");
 const path = require("path");
@@ -23,6 +23,14 @@ const BACKEND_INSTANCE_TOKEN = randomUUID();
 const WINDOW_STATE_FILE = "window-state.json";
 const APP_SCHEME = "bidmanager";
 const APP_ORIGIN = `${APP_SCHEME}://app`;
+const IS_WINDOWS = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
+const BACKEND_BINARY = IS_WINDOWS ? "BidManagerControlBackend.exe" : "BidManagerControlBackend";
+
+function logDirectory() {
+  if (IS_MAC) return path.join(app.getPath("home"), "Library", "Logs", "BidManagerControl");
+  return path.join(process.env.LOCALAPPDATA || app.getPath("userData"), "BidManagerControl");
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -42,8 +50,7 @@ let backendProc = null;
 
 function shellLog(message) {
   try {
-    const localData = process.env.LOCALAPPDATA || app.getPath("userData");
-    const logDir = path.join(localData, "BidManagerControl");
+    const logDir = logDirectory();
     fs.mkdirSync(logDir, { recursive: true });
     fs.appendFileSync(
       path.join(logDir, "electron-shell.log"),
@@ -154,15 +161,17 @@ function startBackend() {
     BIDMANAGER_PORT: String(BACKEND_PORT),
     BIDMANAGER_INSTANCE_TOKEN: BACKEND_INSTANCE_TOKEN,
   };
-  const spawnOpts = { env, windowsHide: true, stdio: isDev ? "inherit" : "ignore" };
+  // On macOS/Linux run the backend as its own process group so quitting can
+  // also stop Selenium/geckodriver children it started.
+  const spawnOpts = { env, windowsHide: true, stdio: isDev ? "inherit" : "ignore", detached: !IS_WINDOWS };
 
   if (isDev) {
     const scriptPath = path.join(app.getAppPath(), "..", "server", "api_server.py");
-    backendProc = spawn("python", [scriptPath], { ...spawnOpts, cwd: path.dirname(scriptPath) });
+    backendProc = spawn(IS_WINDOWS ? "python" : "python3", [scriptPath], { ...spawnOpts, cwd: path.dirname(scriptPath) });
     return;
   }
 
-  const backendExe = path.join(process.resourcesPath, "backend", "BidManagerControlBackend.exe");
+  const backendExe = path.join(process.resourcesPath, "backend", BACKEND_BINARY);
   backendProc = spawn(backendExe, [], spawnOpts);
   shellLog(`Started packaged backend PID ${backendProc.pid || "unknown"} on ${BACKEND_URL}.`);
   backendProc.on("error", (err) => shellLog(`Backend process error: ${err?.stack || err}`));
@@ -172,6 +181,14 @@ function startBackend() {
 function stopBackend() {
   if (!backendProc || backendProc.killed) return;
   try {
+    if (!IS_WINDOWS && backendProc.pid) {
+      try {
+        process.kill(-backendProc.pid, "SIGTERM");
+        return;
+      } catch (_) {
+        // Fall through to killing just the backend process.
+      }
+    }
     backendProc.kill();
   } catch (_) {
     // Ignore shutdown race conditions.
@@ -259,9 +276,34 @@ async function createMainWindow() {
   });
 }
 
+function installMacMenu() {
+  // Without an application menu macOS disables Cmd+C/V/X/A/Q/W in the window.
+  if (!IS_MAC) return;
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: "appMenu" },
+    { role: "editMenu" },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        ...(isDev ? [{ role: "toggleDevTools" }] : []),
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    { role: "windowMenu" },
+  ]));
+}
+
 app.on("ready", async () => {
   if (!hasSingleInstanceLock) return;
   try {
+    installMacMenu();
     shellLog(`Application ready (version ${app.getVersion()}).`);
     registerFrontendProtocol();
     await createMainWindow();
@@ -278,8 +320,10 @@ app.on("before-quit", () => {
 });
 
 app.on("window-all-closed", () => {
+  // The backend lives with the window, so quit on every platform (a Mac app
+  // left running without its backend would be an empty shell).
   stopBackend();
-  if (process.platform !== "darwin") app.quit();
+  app.quit();
 });
 
 app.on("activate", async () => {

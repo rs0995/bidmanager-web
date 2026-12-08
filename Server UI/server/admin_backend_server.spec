@@ -124,7 +124,8 @@ a = Analysis(
         "scipy",
         "sqlalchemy",
         "pytest",
-        "unittest",
+        # "unittest" must stay bundled: pyparsing (via httplib2 / Google APIs)
+        # imports it at load time and the scraper import fails without it.
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

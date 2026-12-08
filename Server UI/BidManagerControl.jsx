@@ -90,6 +90,8 @@ const DEFAULT_CONFIG = {
   dedupe_by_tender_id: true,
   job_ttl_minutes: 45,
   job_queue_ttl_minutes: 720,
+  job_stall_minutes: 5,
+  job_stall_retry_minutes: 10,
   max_queue_depth: 25,
   poll_interval_ms: 1200,
   read_only_mode: false,
@@ -1254,6 +1256,12 @@ function ConfigPanel({ toast, env, base, adminKey, setBase, dbUrl, setDbUrl, sto
             </Field>
             <Field label="Give up on a queued job after" hint="How long a job may wait for a free session. Keep well above the running limit so a backlog drains instead of being dropped unstarted" dirty={isDirty('job_queue_ttl_minutes')}>
               <NumIn value={draft.job_queue_ttl_minutes} onChange={(v) => set('job_queue_ttl_minutes', v)} suffix="min" step={30} />
+            </Field>
+            <Field label="Treat a job as stuck after" hint="No log line or progress for this long: the job is stopped, the next one runs, and it retries once the rest of the queue has finished" dirty={isDirty('job_stall_minutes')}>
+              <NumIn value={draft.job_stall_minutes} onChange={(v) => set('job_stall_minutes', v)} suffix="min" />
+            </Field>
+            <Field label="Abort a stuck retry after" hint="If the retry also goes this long without progress, it is cancelled for good" dirty={isDirty('job_stall_retry_minutes')}>
+              <NumIn value={draft.job_stall_retry_minutes} onChange={(v) => set('job_stall_retry_minutes', v)} suffix="min" />
             </Field>
             <Field label="Queue depth limit" dirty={isDirty('max_queue_depth')}>
               <NumIn value={draft.max_queue_depth} onChange={(v) => set('max_queue_depth', v)} />

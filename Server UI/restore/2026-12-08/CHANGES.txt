@@ -12,3 +12,18 @@
   server/api_server.py: _run_consolidated_scrape_pass() now enqueues websites oldest-last_run_at first instead of iterating a set (which put the lowest website id first every time)
   BidManagerControl.jsx: Job queue group gains "Give up on a queued job after"; existing field relabelled "Abandon a running job after" with a hint that it counts from start
   test_job_runtime.py: TTL test split into running vs queued cases, plus 2 new tests (starved job is retried and not counted as run; longest-waiting website is served first). Full suite 373 passed. Not deployed.
+---- 19:05 macOS packaging of BidManager Control
+- electron/main.cjs: platform-aware backend binary name (.exe only on Windows), logs to ~/Library/Logs/BidManagerControl on macOS, python3 in dev, Mac app menu (Edit shortcuts), quit + kill backend process group on window close.
+- electron/package.json: electron:dist:mac script + mac/dmg build config (arm64, ad-hoc signed). Windows config unchanged.
+- server/admin_backend_server.py: startup log goes to ~/Library/Logs/BidManagerControl on macOS.
+- New build_admin_electron_mac.sh; CLAUDE.md macOS build note.
+---- 19:06 macOS packaging, follow-up
+- server/app_core.py: frozen-app data dir uses ~/Library/Application Support/BidManagerControl on macOS (Windows %LOCALAPPDATA% unchanged; OCI server not frozen, unaffected).
+- server/admin_backend_server.spec: stop excluding unittest (pyparsing imports it; scraper deps failed to load in the frozen backend).
+----
+2026-12-08 16:10  OCI Server Manager (Mac): stall watchdog for running jobs (user request: stuck > 5 min -> stop and move on, retry after the queue; still stuck > 10 min -> abort)
+  server/api_server.py: new watchdog thread (_stall_watchdog_tick every 15 s). Sign of life = a log line or a check_job_cancelled() from the job's own thread (download loops and the captcha wait poll it, so slow files / human captcha entry are not stalls). Idle >= job_stall_minutes (default 5): job marked stalled + cancel_requested (persisted), its registered browsers are quit on throwaway threads, the job unwinds and is re-queued but held in _deferred_stalled_jobs until nothing else is queued/running. A stall on that retry >= job_stall_retry_minutes (default 10) -> cancelled "aborted".
+  server/api_server.py: if the thread is still stuck 60 s after its browser was closed, the watchdog takes its slot back (_slot_holders bookkeeping so a late exit can't free a second slot), settles the job itself, and marks the run orphaned so anything the stuck thread does later is ignored.
+  server/api_server.py: queue-wait TTL measured from queued_at (fresh on requeue/deferral); console /admin/jobs + /admin/metrics reloads of _jobs now keep process-local flags (_PROCESS_LOCAL_JOB_KEYS) instead of wiping them -- also protects never_started from the earlier fix.
+  BidManagerControl.jsx: Job queue gains "Treat a job as stuck after" and "Abort a stuck retry after".
+  test_job_runtime.py: 3 new tests (steps aside + retries after queue; retry stall aborts at 10 not 5; thread ignoring closed browser loses its slot and its late return changes nothing). Mutation-checked. Full suite 376 passed. Not deployed.

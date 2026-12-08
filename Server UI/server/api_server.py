@@ -1926,6 +1926,18 @@ _JOB_WORKER_COUNT = max(1, min(8, int(os.getenv("BIDMANAGER_WORKER_THREADS", "4"
 _job_executor = ThreadPoolExecutor(max_workers=_JOB_WORKER_COUNT, thread_name_prefix="bidmanager-job")
 _execution_condition = threading.Condition()
 _running_job_slots = 0
+_slot_holders: set[str] = set()  # job ids holding an execution slot (guarded by _execution_condition)
+# Stall watchdog state (see _stall_watchdog_tick):
+_job_last_activity: dict[str, float] = {}  # job id -> last log line / cancel check from its own thread
+_job_resources: dict[str, list] = {}       # job id -> browsers it opened, so a hung one can be closed from outside
+_deferred_stalled_jobs: list[str] = []     # stalled jobs held back until the rest of the queue finishes (_job_lock)
+_orphaned_runs: set[tuple[str, int]] = set()  # (job id, attempt) runs the watchdog gave up on (_job_lock)
+# Job-dict keys that are not background_jobs columns and so must survive a
+# reload of _jobs from the DB.
+_PROCESS_LOCAL_JOB_KEYS = (
+    "never_started", "queued_at", "stalled", "stalled_at", "stall_idle_minutes",
+    "stall_retries", "stall_settling",
+)
 _captcha_lock = threading.Lock()
 _CAPTCHA_TTL_SECONDS = 300
 _live_log_lock = threading.Lock()
@@ -2204,7 +2216,9 @@ def _job_cancel_requested(job_id: str) -> bool:
             never_started = False
         else:
             ttl_seconds = _job_ttl_seconds("job_queue_ttl_minutes", 720)
-            age_from = float(job.get("created_at") or now)
+            # queued_at = when it was last put back on the queue (a retry or a
+            # stall deferral), so a re-queued job gets a fresh wait budget.
+            age_from = float(job.get("queued_at") or job.get("created_at") or now)
             reason = (
                 "Job never started: it waited in the queue longer than the "
                 f"configured {ttl_seconds // 60} minutes."
@@ -2359,13 +2373,19 @@ def _acquire_execution_slot(job_id: str) -> bool:
         if _job_cancel_requested(job_id):
             return False
         _running_job_slots += 1
+        _slot_holders.add(job_id)
         return True
 
 
-def _release_execution_slot() -> None:
+def _release_execution_slot(job_id: Optional[str] = None) -> None:
     global _running_job_slots
     with _execution_condition:
-        _running_job_slots = max(0, _running_job_slots - 1)
+        # Only the current holder frees a slot. If the stall watchdog already
+        # took it back (_force_release_slot), the hung thread's late exit must
+        # not free a second slot that now belongs to another job.
+        if job_id is None or job_id in _slot_holders:
+            _slot_holders.discard(job_id)
+            _running_job_slots = max(0, _running_job_slots - 1)
         no_running_slots = _running_job_slots == 0
         _execution_condition.notify_all()
     if no_running_slots and core.setting_bool("drain_mode", False):
@@ -2408,6 +2428,7 @@ def _requeue_or_fail_job(job_id: str, error_message: str, logs: list[str]) -> bo
             # Back in the queue: the next attempt gets a fresh queue-wait budget
             # and must not inherit a stale starvation flag.
             never_started=False,
+            queued_at=time.time(),
         )
         return True
     _update_job(
@@ -2456,30 +2477,56 @@ def _run_job(job_id: str):
         _rearm_if_never_started(job_id)
         return
     if not _claim_job(job_id, initial):
-        _release_execution_slot()
+        _release_execution_slot(job_id)
         return
     action = initial.get("action", "")
     payload = dict(initial.get("payload") or {})
     last_persisted = [0.0]
+    with _job_lock:
+        attempt = int((_jobs.get(job_id) or {}).get("attempt_count") or 0)
+    run_key = (job_id, attempt)
+    stall_outcome = None  # set when this run ended because the stall watchdog stopped it
+
+    def _orphaned() -> bool:
+        # The watchdog gave up on this run and settled the job itself; whatever
+        # this thread does afterwards must not touch the job (it may already be
+        # running again as a retry).
+        return run_key in _orphaned_runs
 
     def _capture_log(message):
         msg = str(message)
         logs.append(msg)
+        if _orphaned():
+            return
         now = time.time()
+        _job_last_activity[job_id] = now
         if now - last_persisted[0] >= 5:
             _update_job(job_id, logs=list(logs), heartbeat_at=now)
             last_persisted[0] = now
 
+    def _alive_and_cancel_check():
+        # Every check_job_cancelled() from this job's thread is a sign of life:
+        # download loops call it per chunk and the captcha wait per poll, so
+        # neither a slow file nor a person typing a captcha looks like a stall.
+        if _orphaned():
+            return True
+        _job_last_activity[job_id] = time.time()
+        return _job_cancel_requested(job_id)
+
     try:
         _log_context.tag = f"[{action} #{job_id[:8]}] "
         _clear_captcha_state()
+        _job_last_activity[job_id] = time.time()
         core.configure_job_runtime(
             log_handler=_capture_log,
-            cancel_checker=lambda: _job_cancel_requested(job_id),
+            cancel_checker=_alive_and_cancel_check,
             captcha_handler=lambda image, context, timeout: _create_and_wait_for_captcha(
                 job_id, image, context, timeout
             ),
         )
+        # The same list object register_job_driver() appends to, so the stall
+        # watchdog can close this job's browsers from its own thread.
+        _job_resources[job_id] = core._job_runtime.resources
         core.check_job_cancelled()
         # An "update" job only checks the portal for new corrigendum/pre-bid
         # files and completes either way, so the before/after count is what
@@ -2530,19 +2577,23 @@ def _run_job(job_id: str):
                 except HTTPException as exc:
                     _append_live_log(f"Follow-up job '{followup}' was not queued: {exc.detail}")
     except core.JobCancelledError:
-        with _job_lock:
-            cancel_reason = str((_jobs.get(job_id) or {}).get("error") or "Cancelled by operator.")
-        _update_job(
-            job_id,
-            status="cancelled",
-            error=cancel_reason,
-            logs=logs,
-            finished_at=time.time(),
-            heartbeat_at=time.time(),
-            cancel_requested=True,
-        )
+        stall_outcome = _stall_takeover(run_key, logs)
+        if not stall_outcome:
+            with _job_lock:
+                cancel_reason = str((_jobs.get(job_id) or {}).get("error") or "Cancelled by operator.")
+            _update_job(
+                job_id,
+                status="cancelled",
+                error=cancel_reason,
+                logs=logs,
+                finished_at=time.time(),
+                heartbeat_at=time.time(),
+                cancel_requested=True,
+            )
     except core.JobRequeueError as exc:
-        requeue_requested = _requeue_or_fail_job(job_id, str(exc), logs)
+        stall_outcome = _stall_takeover(run_key, logs)
+        if not stall_outcome:
+            requeue_requested = _requeue_or_fail_job(job_id, str(exc), logs)
     except core.PortalActionUnsupported as exc:
         # Retrying can't help: this portal type has no implementation for the action.
         _update_job(
@@ -2554,18 +2605,241 @@ def _run_job(job_id: str):
             heartbeat_at=time.time(),
         )
     except Exception as e:
-        requeue_requested = _requeue_or_fail_job(job_id, str(e), logs)
+        # A browser closed under a stalled job surfaces here as a WebDriver error.
+        stall_outcome = _stall_takeover(run_key, logs)
+        if not stall_outcome:
+            requeue_requested = _requeue_or_fail_job(job_id, str(e), logs)
     finally:
         core.clear_job_runtime()
         _log_context.tag = ""
-        _expire_job_captchas(job_id)
-        _release_execution_slot()
-        if requeue_requested:
-            _job_futures[job_id] = _job_executor.submit(_run_job, job_id)
+        if stall_outcome == "orphaned" or _orphaned():
+            # The watchdog already freed the slot and settled the job; the job
+            # may be running again as a retry, so leave all of its state alone.
+            with _job_lock:
+                _orphaned_runs.discard(run_key)
         else:
-            # Terminal (completed / failed / cancelled): record the real finish
-            # time on any saved custom job this job ran for.
-            _touch_saved_job_last_run(job_id, time.time())
+            _job_resources.pop(job_id, None)
+            _job_last_activity.pop(job_id, None)
+            _expire_job_captchas(job_id)
+            _release_execution_slot(job_id)
+            if requeue_requested:
+                _job_futures[job_id] = _job_executor.submit(_run_job, job_id)
+            elif stall_outcome == "deferred":
+                pass  # held back; _release_deferred_jobs_if_idle() resubmits it
+            else:
+                # Terminal (completed / failed / cancelled): record the real finish
+                # time on any saved custom job this job ran for.
+                _touch_saved_job_last_run(job_id, time.time())
+            _release_deferred_jobs_if_idle()
+
+
+# --- Stall watchdog ----------------------------------------------------------
+# A running job that shows no sign of life (no log line and no cancel check
+# from its own thread) for job_stall_minutes is stopped where it is, its slot
+# goes to the next queued job, and it is retried once nothing else is queued or
+# running. If the retry stalls for job_stall_retry_minutes it is aborted.
+_STALL_CHECK_SECONDS = 15
+# After a stalled job's browsers are closed it normally unwinds within seconds.
+# If its thread is still stuck after this long, the watchdog takes the slot
+# back and settles the job itself so the queue keeps moving.
+_STALL_FORCE_RELEASE_GRACE_SECONDS = 60
+_stall_watchdog_stop = threading.Event()
+_stall_watchdog_thread = None
+
+
+def _force_release_slot(job_id: str) -> bool:
+    global _running_job_slots
+    with _execution_condition:
+        if job_id not in _slot_holders:
+            return False
+        _slot_holders.discard(job_id)
+        _running_job_slots = max(0, _running_job_slots - 1)
+        _execution_condition.notify_all()
+    return True
+
+
+def _claim_stall_settlement(run_key: tuple, *, orphan: bool):
+    """Atomically take responsibility for settling a stalled run, so the job
+    thread and the watchdog can never both settle it. Returns "orphaned" when
+    the watchdog already owns this run (job-thread side only), None when the
+    run is not stalled or is already being settled, else (stall_retries,
+    idle_minutes)."""
+    job_id = run_key[0]
+    with _job_lock:
+        if not orphan and run_key in _orphaned_runs:
+            return "orphaned"
+        job = _jobs.get(job_id)
+        if not job or not job.get("stalled") or job.get("stall_settling"):
+            return None
+        job["stall_settling"] = True
+        if orphan:
+            _orphaned_runs.add(run_key)
+        return int(job.get("stall_retries") or 0), int(job.get("stall_idle_minutes") or 0)
+
+
+def _apply_stall_settlement(job_id: str, retries: int, idle_minutes: int, logs=None) -> str:
+    """First stall: back on the queue, held until the queue is otherwise empty.
+    A stall on that retry: aborted for good."""
+    now = time.time()
+    extra = {"logs": list(logs)} if logs is not None else {}
+    if retries == 0:
+        _update_job(
+            job_id,
+            status="queued",
+            result=None,
+            progress=0,
+            started_at=None,
+            finished_at=None,
+            heartbeat_at=now,
+            worker_id="",
+            cancel_requested=False,
+            stalled=False,
+            stall_settling=False,
+            stalled_at=None,
+            stall_retries=1,
+            queued_at=now,
+            error=(
+                f"No activity for {idle_minutes} min, so it was stopped and moved to the back "
+                "of the queue. It will retry once every other job has finished."
+            ),
+            **extra,
+        )
+        with _job_lock:
+            if job_id not in _deferred_stalled_jobs:
+                _deferred_stalled_jobs.append(job_id)
+        _append_live_log(f"Job {job_id[:8]} stalled; it will retry after the rest of the queue.")
+        return "deferred"
+    _update_job(
+        job_id,
+        status="cancelled",
+        cancel_requested=True,
+        stalled=False,
+        stall_settling=False,
+        finished_at=now,
+        heartbeat_at=now,
+        error=(
+            f"Stalled again on its retry (no activity for {idle_minutes} min), so it was aborted."
+        ),
+        **extra,
+    )
+    _append_live_log(f"Job {job_id[:8]} stalled again on its retry and was aborted.")
+    return "aborted"
+
+
+def _stall_takeover(run_key: tuple, logs) -> Optional[str]:
+    """Called from _run_job's failure paths. None = the job was not stalled
+    (normal handling applies); otherwise "orphaned", "deferred" or "aborted"."""
+    claim = _claim_stall_settlement(run_key, orphan=False)
+    if claim is None or claim == "orphaned":
+        return claim
+    return _apply_stall_settlement(run_key[0], claim[0], claim[1], logs)
+
+
+def _release_deferred_jobs_if_idle() -> int:
+    """Resubmit stalled jobs once nothing else is queued or running."""
+    with _job_lock:
+        if not _deferred_stalled_jobs:
+            return 0
+        deferred = set(_deferred_stalled_jobs)
+        busy = any(
+            job.get("status") in ("queued", "running")
+            for job_id, job in _jobs.items()
+            if job_id not in deferred
+        )
+        if busy:
+            return 0
+        ready = list(_deferred_stalled_jobs)
+        _deferred_stalled_jobs.clear()
+    for job_id in ready:
+        _append_live_log(f"Queue is clear; retrying stalled job {job_id[:8]}.")
+        _job_futures[job_id] = _job_executor.submit(_run_job, job_id)
+    return len(ready)
+
+
+def _stall_watchdog_tick(now: Optional[float] = None) -> None:
+    now = time.time() if now is None else now
+    first_limit = _job_ttl_seconds("job_stall_minutes", 5)
+    retry_limit = _job_ttl_seconds("job_stall_retry_minutes", 10)
+    with _job_lock:
+        running = [
+            (job_id, dict(job)) for job_id, job in _jobs.items()
+            if job.get("status") == "running" and job_id in _job_resources
+        ]
+    for job_id, job in running:
+        run_key = (job_id, int(job.get("attempt_count") or 0))
+        if job.get("stalled"):
+            if now - float(job.get("stalled_at") or now) < _STALL_FORCE_RELEASE_GRACE_SECONDS:
+                continue
+            claim = _claim_stall_settlement(run_key, orphan=True)
+            if not isinstance(claim, tuple):
+                continue  # the job thread is settling it itself
+            _job_resources.pop(job_id, None)
+            _job_last_activity.pop(job_id, None)
+            _force_release_slot(job_id)
+            _expire_job_captchas(job_id)
+            outcome = _apply_stall_settlement(job_id, claim[0], claim[1])
+            _append_live_log(
+                f"Job {job_id[:8]} did not stop after its browser was closed; "
+                f"freed its slot for the next job ({outcome})."
+            )
+            continue
+        last = float(_job_last_activity.get(job_id) or job.get("started_at") or now)
+        retries = int(job.get("stall_retries") or 0)
+        idle = now - last
+        if idle < (retry_limit if retries else first_limit):
+            continue
+        with _job_lock:
+            live = _jobs.get(job_id)
+            if not live or live.get("status") != "running" or live.get("stalled"):
+                continue
+        idle_minutes = max(1, int(idle // 60))
+        # Persisted (cancel_requested) so a console poll that reloads _jobs from
+        # the DB cannot undo it; the job's next cancel check then unwinds it.
+        _update_job(
+            job_id, stalled=True, stalled_at=now, stall_idle_minutes=idle_minutes,
+            cancel_requested=True,
+        )
+        what = "aborting it" if retries else "stopping it; it will retry after the rest of the queue"
+        _append_live_log(
+            f"Job {job_id[:8]} ({job.get('action')}) has shown no activity for "
+            f"{idle_minutes} min; {what}."
+        )
+        # A hung Selenium call never reaches a cancel check, so close the
+        # job's browsers to make it fail out. Each close runs on its own
+        # throwaway thread: if chromedriver itself is what hung, quit() can
+        # block too, and that must not freeze the watchdog.
+        for driver in list(_job_resources.get(job_id) or []):
+            threading.Thread(
+                target=_quit_quietly, args=(driver,),
+                name="bidmanager-stall-quit", daemon=True,
+            ).start()
+    _release_deferred_jobs_if_idle()
+
+
+def _quit_quietly(driver) -> None:
+    try:
+        driver.quit()
+    except Exception:
+        pass
+
+
+def _stall_watchdog_loop() -> None:
+    while not _stall_watchdog_stop.is_set():
+        try:
+            _stall_watchdog_tick()
+        except Exception as exc:
+            _append_live_log(f"Stall watchdog error: {exc}")
+        _stall_watchdog_stop.wait(_STALL_CHECK_SECONDS)
+
+
+def _start_stall_watchdog() -> None:
+    global _stall_watchdog_thread
+    if _stall_watchdog_thread and _stall_watchdog_thread.is_alive():
+        return
+    _stall_watchdog_thread = threading.Thread(
+        target=_stall_watchdog_loop, name="bidmanager-stall-watchdog", daemon=True,
+    )
+    _stall_watchdog_thread.start()
 
 
 def _queue_limit() -> int:
@@ -2776,6 +3050,14 @@ def _load_and_recover_jobs(*, recover_running: bool = True, submit_queued: bool 
                 )
                 _persist_job(job_id, job)
         with _job_lock:
+            previous = _jobs.get(job_id)
+            if previous:
+                # The console's /admin/jobs and /admin/metrics polls reload every
+                # job from the DB; keep the flags that only live in this process
+                # (stall watchdog / starvation state) instead of wiping them.
+                for key in _PROCESS_LOCAL_JOB_KEYS:
+                    if key in previous:
+                        job.setdefault(key, previous[key])
             _jobs[job_id] = job
         if submit_queued and job["status"] == "queued" and not job.get("cancel_requested"):
             _persist_job(job_id, job)
@@ -6084,6 +6366,12 @@ ADMIN_CONFIG_KEYS = {
     # job_ttl_minutes (which caps running time) so a backlog drains instead of
     # being reaped unstarted; 720 min fits inside a 10:00-21:30 scrape window.
     "job_queue_ttl_minutes": "720",
+    # Stall watchdog: a running job with no log line or cancel check for this
+    # long is stopped, its slot goes to the next job, and it retries after the
+    # rest of the queue; if that retry stalls for job_stall_retry_minutes it
+    # is aborted.
+    "job_stall_minutes": "5",
+    "job_stall_retry_minutes": "10",
     "max_queue_depth": "25",
     "poll_interval_ms": "1200",
     "read_only_mode": "false",
@@ -7655,6 +7943,7 @@ if _job_execution_enabled():
     _load_and_recover_jobs(recover_running=True, submit_queued=True)
     _start_queue_poller()
     _start_scheduler()
+    _start_stall_watchdog()
 else:
     _load_and_recover_jobs(recover_running=False, submit_queued=False)
 # -- Bid Agent (bid packs: section map, qualification criteria, bid forms) --

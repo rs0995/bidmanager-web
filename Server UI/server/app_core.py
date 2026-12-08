@@ -82,12 +82,16 @@ except Exception:
     fitz = None
     PDF_SUPPORT = False
 
+def _local_data_root():
+    # Per-user data folder for the packaged desktop app: %LOCALAPPDATA% on
+    # Windows, ~/Library/Application Support on macOS.
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    return os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
+
 def _get_app_base_dir():
     if getattr(sys, "frozen", False):
-        return os.path.join(
-            os.getenv("LOCALAPPDATA") or os.path.expanduser("~"),
-            APP_NAME,
-        )
+        return os.path.join(_local_data_root(), APP_NAME)
     return os.path.dirname(os.path.abspath(__file__))
 
 def _safe_getcwd():
@@ -109,10 +113,7 @@ def _resolve_path(raw, fallback=""):
 APP_CONFIG_DIR = _get_app_base_dir()
 APP_PATHS_FILE = os.path.join(APP_CONFIG_DIR, "app_paths.json")
 USER_SETTINGS_FILE = os.path.join(APP_CONFIG_DIR, "user_settings.json")
-LEGACY_LOCALAPPDATA_DIR = os.path.join(
-    os.getenv("LOCALAPPDATA") or os.path.expanduser("~"),
-    APP_NAME
-)
+LEGACY_LOCALAPPDATA_DIR = os.path.join(_local_data_root(), APP_NAME)
 LEGACY_LOCALAPPDATA_USER_SETTINGS_FILE = os.path.join(LEGACY_LOCALAPPDATA_DIR, "user_settings.json")
 DB_FILE = "tender_manager.db"
 ROOT_FOLDER = "My_Tender_Projects"

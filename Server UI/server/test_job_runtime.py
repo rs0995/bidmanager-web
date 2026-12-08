@@ -686,6 +686,158 @@ class DurableJobRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    # Shared set-up for the stall watchdog tests: a fake fetch_organisations the
+    # test drives per website, a fake browser whose quit() is how the watchdog
+    # breaks a hung Selenium call, and helpers to wait for job states. Time is
+    # simulated by passing a future `now` to _stall_watchdog_tick().
+    _STALL_PRELUDE = """
+        import threading
+        import time
+        import api_server as api
+        api._scheduler_stop.set()
+        api._stall_watchdog_stop.set()
+        api.core.ScraperBackend.set_setting('max_concurrent_sessions', '1')
+
+        class FakeDriver:
+            def __init__(self):
+                self.closed = threading.Event()
+            def set_page_load_timeout(self, _seconds):
+                pass
+            def quit(self):
+                self.closed.set()
+
+        calls = []                       # (website_id, call number) in start order
+        behaviour = {}                   # website_id -> list of per-call modes
+        zombie_release = threading.Event()
+
+        def fake_fetch(website_id):
+            website_id = int(website_id)
+            n = sum(1 for w, _ in calls if w == website_id) + 1
+            calls.append((website_id, n))
+            modes = behaviour.get(website_id, ['ok'])
+            mode = modes[min(n, len(modes)) - 1]
+            if mode == 'hang':           # hung Selenium call: only a closed browser ends it
+                driver = api.core.register_job_driver(FakeDriver())
+                if not driver.closed.wait(30):
+                    raise AssertionError('browser was never closed')
+                raise RuntimeError('invalid session id: browser closed')
+            if mode == 'zombie':         # ignores the closed browser entirely
+                api.core.register_job_driver(FakeDriver())
+                zombie_release.wait(30)
+                return True
+            time.sleep(0.2)
+            return True
+
+        api.core.ScraperBackend.fetch_organisations_logic = staticmethod(fake_fetch)
+
+        def status(job_id):
+            with api._job_lock:
+                return dict(api._jobs[job_id])
+
+        def wait_for(job_id, wanted, attempt=None, timeout=15):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                job = status(job_id)
+                if job['status'] in wanted and (attempt is None or job.get('attempt_count') == attempt) \\
+                        and (job['status'] != 'running' or job_id in api._job_resources):
+                    return job
+                time.sleep(0.05)
+            raise AssertionError((job_id, wanted, status(job_id)))
+
+        def tick(minutes_ahead):
+            api._stall_watchdog_tick(now=time.time() + minutes_ahead * 60)
+    """
+
+    def test_stalled_job_steps_aside_and_retries_after_the_queue(self):
+        with tempfile.TemporaryDirectory(prefix="bidmanager-stall-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                textwrap.dedent(self._STALL_PRELUDE) + textwrap.dedent("""
+                behaviour[1] = ['hang', 'ok']          # stalls once, fine on the retry
+                a = api._enqueue_job('fetch_organisations', {'website_id': 1})['job_id']
+                wait_for(a, {'running'})
+                b = api._enqueue_job('fetch_organisations', {'website_id': 2})['job_id']
+                time.sleep(0.3)
+                assert status(b)['status'] == 'queued'  # B is stuck behind the hung A
+
+                tick(4)                                  # under 5 min: left alone
+                assert status(a)['status'] == 'running' and not status(a).get('stalled')
+
+                tick(6)                                  # over 5 min: stopped, B gets the slot
+                wait_for(b, {'completed'})
+                wait_for(a, {'completed'})
+                assert calls == [(1, 1), (2, 1), (1, 2)], calls   # A retried only after B
+                final = status(a)
+                assert final['stall_retries'] == 1, final
+                assert api._running_job_slots == 0 and not api._slot_holders
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_stall_on_the_retry_aborts_after_ten_minutes(self):
+        with tempfile.TemporaryDirectory(prefix="bidmanager-stall-abort-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                textwrap.dedent(self._STALL_PRELUDE) + textwrap.dedent("""
+                behaviour[1] = ['hang', 'hang']
+                a = api._enqueue_job('fetch_organisations', {'website_id': 1})['job_id']
+                wait_for(a, {'running'}, attempt=1)
+                tick(6)
+                # Queue is otherwise empty, so the retry starts straight away.
+                wait_for(a, {'running'}, attempt=2)
+                tick(6)                                  # the retry gets 10 min, not 5
+                assert status(a)['status'] == 'running', status(a)
+                tick(11)
+                final = wait_for(a, {'cancelled'})
+                assert 'aborted' in final['error'], final['error']
+                assert calls == [(1, 1), (1, 2)], calls          # no third attempt
+                time.sleep(0.5)
+                assert status(a)['status'] == 'cancelled'
+                assert api._running_job_slots == 0 and not api._deferred_stalled_jobs
+                with api.get_db() as conn:
+                    row = conn.execute('SELECT status,error FROM background_jobs WHERE id=?', (a,)).fetchone()
+                assert row[0] == 'cancelled' and 'aborted' in row[1], row
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_job_that_ignores_its_closed_browser_loses_its_slot(self):
+        # The thread stays stuck even after its browser is closed. After the
+        # grace period the watchdog frees the slot, the queue moves on, the job
+        # is retried, and when the stuck thread finally returns it changes nothing.
+        with tempfile.TemporaryDirectory(prefix="bidmanager-stall-zombie-") as tmp:
+            root = self._isolated_server_copy(Path(tmp))
+            result = self._run(
+                root,
+                textwrap.dedent(self._STALL_PRELUDE) + textwrap.dedent("""
+                behaviour[1] = ['zombie', 'ok']
+                a = api._enqueue_job('fetch_organisations', {'website_id': 1})['job_id']
+                wait_for(a, {'running'})
+                b = api._enqueue_job('fetch_organisations', {'website_id': 2})['job_id']
+
+                tick(6)                                  # stalled; browser closed, thread ignores it
+                time.sleep(0.5)
+                assert status(b)['status'] == 'queued', status(b)
+                tick(6 + 2)                              # past the 60 s grace: slot taken back
+                wait_for(b, {'completed'})
+                wait_for(a, {'completed'}, attempt=2)    # retried after B, while the old thread is still stuck
+                assert calls == [(1, 1), (2, 1), (1, 2)], calls
+
+                zombie_release.set()                     # the stuck thread finally returns "success"
+                time.sleep(1.0)
+                final = status(a)
+                assert final['status'] == 'completed' and final['attempt_count'] == 2, final
+                assert api._running_job_slots == 0 and not api._slot_holders, (api._running_job_slots, api._slot_holders)
+                assert not api._orphaned_runs, api._orphaned_runs
+                api._job_executor.shutdown(wait=True, cancel_futures=True)
+                """),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

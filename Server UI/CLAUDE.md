@@ -9,3 +9,6 @@
 
 ## Server API changes
 `server/API_CHANGES.md` is the handoff for app sessions: accounts and organisations, section permissions, portal tender search, checklist file sharing, and each app's to-do (the console's is in section 4, "Server UI console"). Whoever changes `server/` keeps it current.
+
+## macOS build
+`./build_admin_electron_mac.sh` on the Mac mini builds `installer/current/BidManagerControl-<ver>-mac-arm64.dmg` (ad-hoc signed, own build venv `~/.venvs/bidmanager-control-build`). It does not bump the version or consume `CHANGELOG_PENDING.txt`; the Windows `.bat` build owns versioning.
