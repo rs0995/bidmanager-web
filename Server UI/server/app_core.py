@@ -790,7 +790,8 @@ class PortalActionUnsupported(Exception):
 
 PORTAL_NIC = "nic"
 PORTAL_NPROCURE = "nprocure"
-PORTAL_TYPES = (PORTAL_NIC, PORTAL_NPROCURE)
+PORTAL_NGGEPNIC = "nggepnic"  # eprocure.gov.in on its new SPA (/nggepnic/, JSON API)
+PORTAL_TYPES = (PORTAL_NIC, PORTAL_NPROCURE, PORTAL_NGGEPNIC)
 
 
 _job_runtime = threading.local()
@@ -1338,6 +1339,25 @@ def _init_db_schema(conn):
                 ("nProcure Gujarat", "https://tender.nprocure.com", "", PORTAL_NPROCURE),
             )
         c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('seed_nprocure_v1', '1')")
+
+    # One-time: eprocure.gov.in moved to its new SPA (/nggepnic/, JSON API). Switch the old
+    # Eprocure website row (eprocure.gov.in + /eprocure/app) to the nggepnic portal type and the
+    # new org page URL. etenders.gov.in and other NIC portals are untouched. The LIKE pattern is a
+    # parameter (a literal '%' breaks psycopg on Postgres).
+    if not c.execute("SELECT 1 FROM app_settings WHERE key='nggepnic_eprocure_v1'").fetchone():
+        c.execute(
+            "UPDATE websites SET portal_type=?, url=? "
+            "WHERE url LIKE ? AND url LIKE ? AND COALESCE(portal_type,'')!=?",
+            (
+                PORTAL_NGGEPNIC,
+                "https://eprocure.gov.in/nggepnic/#/TendersByOrganisation",
+                "%eprocure.gov.in%",
+                "%/eprocure/app%",
+                PORTAL_NGGEPNIC,
+            ),
+        )
+        c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('nggepnic_eprocure_v1', '1')")
+
     c.execute('''CREATE TABLE IF NOT EXISTS background_jobs (
         id TEXT PRIMARY KEY,
         status TEXT NOT NULL,
@@ -1985,6 +2005,11 @@ class ScraperBackend:
     def _nprocure():
         from scrapers import nprocure
         return nprocure
+
+    @staticmethod
+    def _nggepnic():
+        from scrapers import nggepnic
+        return nggepnic
 
     @staticmethod
     def safe_request(url):
@@ -2667,6 +2692,8 @@ class ScraperBackend:
     def fetch_organisations_logic(website_id):
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().fetch_organisations(website_id)
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            return ScraperBackend._nggepnic().fetch_organisations(website_id)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return False
@@ -3321,6 +3348,9 @@ class ScraperBackend:
     def fetch_tenders_logic(website_id, org_ids=None):
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().fetch_tenders(website_id, org_ids)
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            log_to_gui("Eprocure's new site: tender fetching isn't ported yet (organisations only).")
+            return
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return
@@ -4094,6 +4124,9 @@ class ScraperBackend:
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             log_to_gui("Status check is not supported for nProcure yet; skipped.")
             return 0
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            log_to_gui("Status check isn't ported for the new Eprocure site yet; skipped.")
+            return 0
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return 0
@@ -4191,6 +4224,9 @@ class ScraperBackend:
     def download_tender_results_logic(website_id):
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             log_to_gui("Result download is not supported for nProcure yet; skipped.")
+            return None
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            log_to_gui("Result download isn't ported for the new Eprocure site yet; skipped.")
             return None
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
@@ -4469,6 +4505,8 @@ class ScraperBackend:
             raise PortalActionUnsupported("Enter a tender ID to search.")
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             raise PortalActionUnsupported("Portal search is not supported for nProcure.")
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            raise PortalActionUnsupported("Portal search isn't ported for the new Eprocure site yet.")
         conn = sqlite3.connect(DB_FILE)
         site_row = conn.execute("SELECT status_url FROM websites WHERE id=?", (website_id,)).fetchone()
         conn.close()
@@ -4529,6 +4567,8 @@ class ScraperBackend:
     def fetch_tender_status_single_logic(tender_db_id, client_source=False):
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NPROCURE:
             raise PortalActionUnsupported("Status checks are not supported for nProcure tenders yet.")
+        if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NGGEPNIC:
+            raise PortalActionUnsupported("Status checks aren't ported for the new Eprocure site yet.")
         # client_source: a mobile-app request. Once the status was read and saved the
         # job counts as done even if no result documents exist yet -- returning False
         # made the runner retry (captcha + browser session each time) for nothing.
@@ -4651,6 +4691,9 @@ class ScraperBackend:
     def refresh_tender_details_logic(website_id, target_db_ids):
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().refresh_details(website_id, target_db_ids)
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            log_to_gui("Detail refresh isn't ported for the new Eprocure site yet; skipped.")
+            return None
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return False
@@ -4743,6 +4786,9 @@ class ScraperBackend:
     def download_tenders_logic(website_id, target_db_ids=None, forced_mode=None, include_all=False):
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().download_tenders(website_id, target_db_ids, forced_mode, include_all)
+        if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
+            log_to_gui("Document download isn't ported for the new Eprocure site yet; skipped.")
+            return None
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return False
@@ -5221,6 +5267,8 @@ class ScraperBackend:
     def download_single_tender_logic(tender_db_id, mode):
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().download_single(tender_db_id, mode)
+        if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NGGEPNIC:
+            raise PortalActionUnsupported("Downloads aren't ported for the new Eprocure site yet.")
         try:
             target_id = int(tender_db_id)
         except Exception:

@@ -1,0 +1,6 @@
+----
+2026-12-08 14:27  OCI Server Manager (Mac): new "nggepnic" portal type for eprocure.gov.in on its new SPA (Fetch Organisations, step 1)
+  new server/scrapers/nggepnic.py (JSON API at <host>/nggepnic_home_service; session via /home/getToken; captcha AI x3 then manual; org list paged at 70; actualOrgId -> nggepnic_orgs)
+  server/app_core.py: PORTAL_NGGEPNIC + _nggepnic(); dispatch in fetch_organisations_logic; "not ported yet" branches for tender/status/results/refresh/download; one-time migration (nggepnic_eprocure_v1) moves the eprocure.gov.in row only
+  server/api_server.py: add-website detects nggepnic from /nggepnic URLs
+  server/API_CHANGES.md section 13; new test_nggepnic.py (10 tests). Full suite 371 passed. Not deployed.

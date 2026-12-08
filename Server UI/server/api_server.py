@@ -283,7 +283,7 @@ class WebsiteCreate(BaseModel):
     name: str
     url: str
     status_url: str = ""
-    portal_type: Optional[str] = None  # 'nic' | 'nprocure'; detected from the URL when omitted
+    portal_type: Optional[str] = None  # 'nic' | 'nprocure' | 'nggepnic'; detected from the URL when omitted
 
 class WebsiteUpdate(BaseModel):
     name: str
@@ -623,7 +623,12 @@ def create_website(body: WebsiteCreate):
     portal_type = str(body.portal_type or "").strip().lower()
     if not portal_type:
         host = (urlparse(u if "://" in u else f"https://{u}").hostname or "").lower()
-        portal_type = core.PORTAL_NPROCURE if host.endswith("nprocure.com") else core.PORTAL_NIC
+        if host.endswith("nprocure.com"):
+            portal_type = core.PORTAL_NPROCURE
+        elif "/nggepnic" in u:
+            portal_type = core.PORTAL_NGGEPNIC
+        else:
+            portal_type = core.PORTAL_NIC
     if portal_type not in core.PORTAL_TYPES:
         raise HTTPException(400, f"Unknown portal type '{portal_type}'")
     ok = core.ScraperBackend.add_website_logic(body.name, body.url, body.status_url, portal_type)
