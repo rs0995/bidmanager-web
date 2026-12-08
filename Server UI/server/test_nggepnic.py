@@ -194,13 +194,250 @@ class NggepnicTests(unittest.TestCase):
         core.ScraperBackend.fetch_organisations_logic(self.website_id)  # second pass
         self.assertEqual(self._rows("SELECT is_selected FROM organizations WHERE name='Org 005'")[0][0], 1)
 
-    def test_tender_stage_actions_not_ported(self):
-        # fetch_tenders: must not requeue (not False) and must not touch the NIC path.
-        self.assertIsNot(core.ScraperBackend.fetch_tenders_logic(self.website_id), False)
+    def test_unported_actions_still_no_op(self):
+        # Nothing selected / nothing fetched yet: no requeue (not False), never the NIC path.
+        self.assertIsNone(core.ScraperBackend.fetch_tenders_logic(self.website_id))
         self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
         self.assertIsNone(core.ScraperBackend.download_tender_results_logic(self.website_id))
         self.assertIsNone(core.ScraperBackend.refresh_tender_details_logic(self.website_id, []))
         self.assertIsNone(core.ScraperBackend.download_tenders_logic(self.website_id))
+
+
+def make_tender(org, n, **overrides):
+    row = {
+        "id": f"WI-{org}-{n}",
+        "tenderId": f"2026_{org}_{1000 + n}_1",
+        "tenderRefNo": f"REF/{org}/{n}",
+        "tenderTitle": f"Work {n} for {org}",
+        "publishDate": "01-Dec-2026 10:00 AM",
+        "closingDate": "20-Dec-2026 03:00 PM",
+        "openingDate": "21-Dec-2026 03:30 PM",
+        "orgChain": f"{org}||Division",
+    }
+    row.update(overrides)
+    return row
+
+
+def make_details(row, *, show_value=True, corrigenda=0):
+    return {
+        "tenderDetails": {"id": row["id"], "tenderId": row["tenderId"], "tenderTitle": row["tenderTitle"],
+                          "tenderRefNo": row["tenderRefNo"], "orgChain": row["orgChain"]},
+        "tenderOtherInfo": {
+            "tenderBasicDetails": {"tenderCategory": "Works", "tenderType": "Open Tender", "paymentMode": "Online"},
+            "emdfeeDetails": {"emdAmount": "250000.00"},
+            "tenderWorkItemDetails": {
+                "tenderTitle": row["tenderTitle"], "workDescription": "Construction of " + row["tenderTitle"],
+                "showTenderValue": show_value, "tenderValue": "12500000", "location": "New Delhi",
+                "preBidMeetingDate": "05-12-2026 11:00",
+            },
+            "tenderCriticalDates": {"publishDate": "01-12-2026 10:00", "bidSubEndDate": "20-12-2026 15:00",
+                                    "bidOpeningDate": "21-12-2026 15:30"},
+            "tenderCorrigendums": [{"corrNo": i} for i in range(corrigenda)],
+            "nitDocuments": [], "workItemDocuments": [],
+        },
+    }
+
+
+class TenderPortal(FakePortal):
+    """FakePortal plus the tender list (captcha on the first page) and the detail call."""
+
+    def __init__(self, orgs, tenders, correct="GOOD12"):
+        super().__init__(orgs, correct)
+        self.tenders = tenders            # org token -> list of rows
+        self.details = {}                 # work item id -> detail reply (default: make_details)
+        self.tender_calls = []            # (token, limit, offset, captcha)
+        self.detail_calls = []
+        self.fail_offset = None           # paging error at this offset (status 500)
+        self.ask_captcha_at = None        # paging asks for a captcha again at this offset
+
+    def __call__(self, client, method, path, retry=True, **kwargs):
+        if path == nggepnic.EP_TENDER_LIST:
+            body = kwargs["json"]
+            token, limit, offset = body["encryptedValue"], int(body["limit"]), int(body["offset"])
+            captcha = body.get("captcha")
+            self.tender_calls.append((token, body["limit"], offset, captcha))
+            self.assertion_body(body)
+            if offset == 0 or (self.ask_captcha_at == offset and captcha is not None):
+                if captcha != self.correct:
+                    return FakeResponse(data={"error-details": {"captcha": "Invalid CAPTCHA"},
+                                              "error": "VALIDATION FAILED"}, status_code=400)
+            elif self.ask_captcha_at == offset:
+                return FakeResponse(data={"error-details": "Please enter the captcha", "error": "Failed"},
+                                    status_code=400)
+            if self.fail_offset is not None and offset == self.fail_offset:
+                return FakeResponse(data={"error": "Failed"}, status_code=500)
+            return FakeResponse(data=list(self.tenders.get(token, []))[offset:offset + limit])
+        if path == nggepnic.EP_TENDER_DETAILS:
+            wid = kwargs["json"]["workItemId"]
+            self.detail_calls.append(wid)
+            if wid in self.details:
+                return FakeResponse(data=self.details[wid])
+            for rows in self.tenders.values():
+                for row in rows:
+                    if row["id"] == wid:
+                        return FakeResponse(data=make_details(row))
+            return FakeResponse(data={"error": "not found"}, status_code=404)
+        return super().__call__(client, method, path, retry=retry, **kwargs)
+
+    @staticmethod
+    def assertion_body(body):
+        # The browser's body shape: string limit, null filters, not a count request.
+        assert isinstance(body["limit"], str), body
+        assert body["tenderCategoryId"] is None and body["productCategoryId"] is None, body
+        assert body["isCountRequest"] is False, body
+
+
+class NggepnicTenderTests(unittest.TestCase):
+    """Step 2: tenders. Borrows the org fixture; orgs are fetched first so tokens exist."""
+
+    tearDown = NggepnicTests.tearDown
+    _rows = NggepnicTests._rows
+
+    def setUp(self):
+        NggepnicTests.setUp(self)
+        self.tenders = {
+            "tok003": [make_tender("ORGA", i) for i in range(1, 86)],   # 10 + 70 + 5
+            "tok004": [make_tender("ORGB", i) for i in range(1, 4)],
+        }
+        self.portal = TenderPortal(make_orgs(125), self.tenders)
+        nggepnic.Client.request.side_effect = self.portal
+        self.assertTrue(nggepnic.fetch_organisations(self.website_id))
+        self.portal.captcha_fetches = 0
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE organizations SET is_selected=1 WHERE website_id=? AND name IN ('Org 003','Org 004')",
+                     (self.website_id,))
+        conn.commit(); conn.close()
+
+    def _tender(self, tender_id):
+        cols = ("org_chain", "title", "tender_value", "emd", "closing_date", "opening_date", "tender_url",
+                "location", "tender_category", "pre_bid_meeting_date", "published_date", "work_description",
+                "tender_ref_no", "corrigendum_count", "COALESCE(is_archived,0)")
+        row = self._rows(f"SELECT {', '.join(cols)} FROM tenders WHERE tender_id=?", (tender_id,))
+        return dict(zip([c.split("(")[-1].split(",")[0] for c in cols], row[0])) if row else None
+
+    def test_fetch_tenders_through_dispatch(self):
+        self.assertTrue(core.ScraperBackend.fetch_tenders_logic(self.website_id))
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM tenders WHERE org_chain='Org 003'")[0][0], 85)
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM tenders WHERE org_chain='Org 004'")[0][0], 3)
+        t = self._tender("2026_ORGA_1001_1")
+        self.assertEqual(t["title"], "Work 1 for ORGA")
+        self.assertEqual(t["tender_value"], "1,25,00,000")
+        self.assertEqual(t["emd"], "2,50,000")
+        self.assertEqual(t["location"], "New Delhi")
+        self.assertEqual(t["tender_category"], "Works")
+        self.assertEqual(t["closing_date"], "20-Dec-2026 03:00 PM")      # listing date, NIC format
+        self.assertEqual(t["opening_date"], "21-Dec-2026 03:30 PM")
+        self.assertEqual(t["published_date"], "01-Dec-2026 10:00 AM")
+        self.assertEqual(t["pre_bid_meeting_date"], "05-Dec-2026 11:00 AM")
+        self.assertEqual(t["work_description"], "Construction of Work 1 for ORGA")
+        self.assertEqual(t["tender_ref_no"], "REF/ORGA/1")
+        self.assertEqual(t["corrigendum_count"], 0)
+        self.assertEqual(t["tender_url"],
+                         "https://eprocure.gov.in/nggepnic/#/FrontEndTenderDetailsExternal?tnid=WI-ORGA-1")
+
+    def test_one_captcha_per_org_then_paging_without(self):
+        nggepnic.fetch_tenders(self.website_id)
+        calls = self.portal.tender_calls
+        org_a = [c for c in calls if c[0] == "tok003"]
+        self.assertEqual([c[1:3] for c in org_a], [("10", 0), ("70", 10), ("70", 80)])
+        self.assertEqual(org_a[0][3], self.portal.correct)
+        self.assertTrue(all(c[3] is None for c in org_a[1:]))
+        org_b = [c for c in calls if c[0] == "tok004"]
+        self.assertEqual(len(org_b), 1)                                     # 3 rows < 10: one page
+        self.assertEqual(self.portal.captcha_fetches, 2)                    # one captcha per org
+        self.assertEqual(len(self.portal.detail_calls), 88)
+
+    def test_unchanged_tenders_skip_details_on_the_next_run(self):
+        nggepnic.fetch_tenders(self.website_id)
+        self.portal.detail_calls.clear()
+        self.tenders["tok004"][1]["closingDate"] = "27-Dec-2026 03:00 PM"   # extended
+        self.assertTrue(nggepnic.fetch_tenders(self.website_id))
+        self.assertEqual(self.portal.detail_calls, ["WI-ORGB-2"])
+        self.assertEqual(self._tender("2026_ORGB_1002_1")["closing_date"], "27-Dec-2026 03:00 PM")
+
+    def test_hidden_tender_value_and_corrigenda(self):
+        row = self.tenders["tok004"][0]
+        self.portal.details[row["id"]] = make_details(row, show_value=False, corrigenda=2)
+        nggepnic.fetch_tenders(self.website_id)
+        t = self._tender(row["tenderId"])
+        self.assertEqual(t["tender_value"], "N/A")
+        self.assertEqual(t["corrigendum_count"], 2)
+
+    def test_complete_listing_archives_missing_tender(self):
+        nggepnic.fetch_tenders(self.website_id)
+        del self.tenders["tok004"][2]
+        self.assertTrue(nggepnic.fetch_tenders(self.website_id))
+        self.assertEqual(self._tender("2026_ORGB_1003_1")["is_archived"], 1)
+        self.assertEqual(self._tender("2026_ORGB_1001_1")["is_archived"], 0)
+
+    def test_incomplete_listing_does_not_archive(self):
+        nggepnic.fetch_tenders(self.website_id)
+        self.portal.fail_offset = 10                                        # Org 003 page 2 fails
+        self.assertTrue(nggepnic.fetch_tenders(self.website_id))            # Org 004 still listed
+        self.assertEqual(self._tender("2026_ORGA_1050_1")["is_archived"], 0)
+
+    def test_paging_captcha_is_solved_again(self):
+        self.portal.ask_captcha_at = 10
+        self.assertTrue(nggepnic.fetch_tenders(self.website_id))
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM tenders WHERE org_chain='Org 003'")[0][0], 85)
+        retried = [c for c in self.portal.tender_calls if c[0] == "tok003" and c[2] == 10]
+        self.assertEqual([c[3] for c in retried], [None, self.portal.correct])
+
+    def test_unsolvable_captcha_stops_the_run(self):
+        core.ScraperBackend.solve_captcha_with_ai.return_value = None
+        core.ScraperBackend.solve_captcha_with_ai.side_effect = None
+        with mock.patch.object(core, "setting_bool",
+                               side_effect=lambda k, d=False: False if k == "captcha_manual_fallback" else d):
+            self.assertFalse(nggepnic.fetch_tenders(self.website_id))
+        self.assertEqual(self.portal.captcha_fetches, 3)                    # first org only, then stop
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM tenders")[0][0], 0)
+
+    def test_manual_captcha_for_tenders_names_the_org(self):
+        core.ScraperBackend.solve_captcha_with_ai.side_effect = [None, None, None, self.portal.correct]
+        manual = mock.Mock(return_value=self.portal.correct)
+        with mock.patch.object(core, "request_manual_captcha", manual):
+            self.assertTrue(nggepnic.fetch_tenders(self.website_id))
+        self.assertEqual(manual.call_count, 1)
+        self.assertIn("Org 003", manual.call_args.kwargs["context"])
+
+    def test_refresh_details_without_captcha(self):
+        nggepnic.fetch_tenders(self.website_id)
+        row = self.tenders["tok004"][0]
+        details = make_details(row)
+        details["tenderOtherInfo"]["tenderWorkItemDetails"]["location"] = "Mumbai"
+        self.portal.details[row["id"]] = details
+        self.portal.captcha_fetches = 0
+        self.portal.detail_calls.clear()
+        db_id = self._rows("SELECT id FROM tenders WHERE tender_id=?", (row["tenderId"],))[0][0]
+        self.assertTrue(core.ScraperBackend.refresh_tender_details_logic(self.website_id, [db_id]))
+        self.assertEqual(self.portal.detail_calls, [row["id"]])
+        self.assertEqual(self.portal.captcha_fetches, 0)
+        self.assertEqual(self._tender(row["tenderId"])["location"], "Mumbai")
+        # refresh did not disturb the listing signature: the next fetch reads no details
+        self.portal.detail_calls.clear()
+        nggepnic.fetch_tenders(self.website_id)
+        self.assertEqual(self.portal.detail_calls, [])
+
+    def test_unported_actions_still_no_op(self):
+        self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
+        self.assertIsNone(core.ScraperBackend.download_tenders_logic(self.website_id))
+
+
+class NggepnicParsingTests(unittest.TestCase):
+    def test_dates(self):
+        n = nggepnic.normalize_date
+        self.assertEqual(n("08-Dec-2026 06:00 PM"), "08-Dec-2026 06:00 PM")
+        self.assertEqual(n("08-12-2026 18:00"), "08-Dec-2026 06:00 PM")
+        self.assertEqual(n("2026-12-08 18:00:00.0"), "08-Dec-2026 06:00 PM")
+        self.assertEqual(n("2026-12-08T18:00:00Z"), "08-Dec-2026 06:00 PM")
+        self.assertEqual(n(1796733000000), "08-Dec-2026 06:00 PM")          # epoch ms, India time
+        self.assertEqual(n(""), "N/A")
+        self.assertEqual(n("NA"), "N/A")
+        self.assertEqual(n("soon"), "soon")
+
+    def test_listing_row_without_tender_id_is_dropped(self):
+        self.assertIsNone(nggepnic.listing_row({"id": "x", "tenderId": " "}))
+        self.assertIsNone(nggepnic.listing_row("junk"))
 
 
 if __name__ == "__main__":

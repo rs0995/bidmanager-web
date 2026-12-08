@@ -1,0 +1,6 @@
+----
+2026-12-09 nggepnic step 2 (tenders). Backed up server/scrapers/nggepnic.py, server/app_core.py, server/test_nggepnic.py, server/API_CHANGES.md.
+- scrapers/nggepnic.py: fetch_tenders (per-org captcha, tender-list-by-organisation paging, tender-info-details for new/changed tenders, nggepnic_tenders state table) and refresh_details; captcha solver generalised (_solve_with_captcha) and no longer fetches an image it will not use when manual fallback is off.
+- app_core.py: fetch_tenders_logic and refresh_tender_details_logic dispatch to nggepnic instead of no-op.
+- test_nggepnic.py: 12 new tender/parsing tests; old "not ported" test split.
+- API_CHANGES.md: section 13 updated.

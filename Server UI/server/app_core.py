@@ -3350,8 +3350,7 @@ class ScraperBackend:
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().fetch_tenders(website_id, org_ids)
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            log_to_gui("Eprocure's new site: tender fetching isn't ported yet (organisations only).")
-            return
+            return ScraperBackend._nggepnic().fetch_tenders(website_id, org_ids)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return
@@ -4693,8 +4692,7 @@ class ScraperBackend:
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().refresh_details(website_id, target_db_ids)
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            log_to_gui("Detail refresh isn't ported for the new Eprocure site yet; skipped.")
-            return None
+            return ScraperBackend._nggepnic().refresh_details(website_id, target_db_ids)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return False

@@ -6,3 +6,6 @@
 - macOS app: Server UI now also packages as an Apple Silicon .dmg (build_admin_electron_mac.sh); Windows behaviour unchanged.
 ----
 2026-12-08 16:10 Stuck jobs no longer hold up the queue. If a running job shows no progress for 5 minutes it is stopped, the next job runs, and the stuck one is retried once everything else has finished; if the retry is stuck for 10 minutes it is cancelled. Both times are in Settings > Job queue.
+- Backend build no longer excludes Python's unittest module, which the scrapers' Google API libraries need to load in the packaged app.
+----
+2026-12-09 04:25 Eprocure (new site): Fetch Tenders and Refresh Details now work. Each organisation needs one captcha (auto-solved, or typed in by you), then all its tenders are read with value, EMD, location, category and corrigendum count. Status checks and document downloads for Eprocure are still to come.
