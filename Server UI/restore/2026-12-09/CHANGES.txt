@@ -10,3 +10,8 @@
   server/client_api.py: /client/captcha/pending + answer also serve ownerless captchas to captcha admins.
   server/scrapers/nggepnic.py: step 3 downloads (validate-with-captcha + GET; NIT/pre-bid singly, work items as <id>.zip, corrigenda best effort); stops run when a captcha can't be solved.
   server/app_core.py: download dispatch to nggepnic.  Tests: test_push_notification_pass.py, test_nggepnic.py. API_CHANGES.md s13 + s16.
+----
+2026-12-09 19:19  nggepnic step 4: status, results, portal search
+  server/scrapers/nggepnic.py: check_status / fetch_status_single / download_results / portal_search via /rightmenu/tender-status-list (captcha) + /home/get-tender-summary-list; result docs into Results.
+  server/app_core.py: dispatch for the four actions; one-time nggepnic_status_url_v1 migration (status_url -> nggepnic/#/TenderStatus).
+  Tests: test_nggepnic.py (NggepnicStatusTests). API_CHANGES.md s13.

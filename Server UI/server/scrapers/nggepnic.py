@@ -35,7 +35,10 @@ item documents come as one section zip (``/download/downloadZipDocuments/validat
 ``GET /download/document/ZipDocuments``), stored as ``<tender id>.zip`` like NIC. Corrigendum
 documents are read from ``POST /home/corrigendum-details`` per corrigendum (best effort). Storage,
 de-duplication and the tender's download columns reuse ``scrapers/nprocure.py``.
-Status checks and results are not ported yet.
+Step 4 = status, results and portal search: ``POST /rightmenu/tender-status-list`` searched by tender
+ID (a captcha per search) gives ``tenderStage`` and the tender's id; ``POST
+/home/get-tender-summary-list {workItemId}`` (no captcha) lists the opening / evaluation / AOC
+documents, fetched like tender documents (one captcha each) into the tender's ``Results`` folder.
 
 Persistence reuses the shared ``organizations`` table the way ``scrapers/nprocure.py`` does, so
 selections and bookmarks (matched by organisation name) are preserved.
@@ -69,6 +72,8 @@ EP_ORG_LIST = "/rightmenu/tenders-organisation-list"
 EP_TENDER_LIST = "/rightmenu/tender-list-by-organisation"
 EP_TENDER_DETAILS = "/home/tender-info-details"
 EP_CORRIGENDUM_DETAILS = "/home/corrigendum-details"
+EP_STATUS_LIST = "/rightmenu/tender-status-list"
+EP_TENDER_SUMMARY = "/home/get-tender-summary-list"
 # Documents: POST the validate call (with a captcha), then GET the file on the same session.
 EP_DOC_VALIDATE = "/download/document/validate"
 EP_DOC_GET = "/download/document"
@@ -181,6 +186,23 @@ class Client:
     def tender_details(self, work_item_id):
         """A tender's detail page data (no captcha). Returns (status_code, parsed_json)."""
         return self._post_json(EP_TENDER_DETAILS, {"workItemId": str(work_item_id)})
+
+    def status_search(self, tender_id, captcha):
+        """Tender Status search by tender ID (the browser's body; captcha on every search).
+        Returns (status_code, parsed_json) -> {tendersCount, tenderDetailsDto: [...]}."""
+        body = {
+            "tenderId": str(tender_id), "tenderRefNo": None, "tenderStatusValue": None, "keyword": None,
+            "formOfContractValue": None, "tenderTypeValue": None, "tenderCategoryValue": None,
+            "productCategoryValue": None, "secretariatValue": None, "organisationValue": None,
+            "departmentValue": None, "divisionValue": None, "subDivisionValue": None, "branchValue": None,
+            "blockValue": None, "fromDate": None, "toDate": None,
+            "isCountRequest": True, "limit": str(FIRST_PAGE_SIZE), "offset": 0, "captcha": captcha,
+        }
+        return self._post_json(EP_STATUS_LIST, body)
+
+    def tender_summary(self, work_item_id):
+        """The status page's "View" (stages, bids, opening/evaluation/AOC documents); no captcha."""
+        return self._post_json(EP_TENDER_SUMMARY, {"workItemId": str(work_item_id)})
 
     def corrigendum_details(self, arc_id, corrigendum_type):
         """One corrigendum's page data (no captcha). Returns (status_code, parsed_json)."""
@@ -1311,3 +1333,342 @@ def download_single(tender_db_id, mode):
     finally:
         core._job_runtime.force_redownload = False
     return result is not False
+
+
+# ---------------------------------------------------------------------------
+# Status, results and portal search (step 4)
+# ---------------------------------------------------------------------------
+_RESULT_STAGES = {stage.lower() for stage in ("Financial Bid Opening", "Financial Evaluation", "AOC", "Concluded")}
+
+# Summary sections and the (file name, doc code) field pairs the status page offers for download.
+_SUMMARY_DOCS = {
+    "technicalOpeningSummary": (("summaryDoc", "docCode"), ("boqFileName", "boqDocCode"),
+                                ("qcbsFileName", "qcbsDocCode")),
+    "technicalEvalSummary": (("technicalUploadedFileName", "docCode"),
+                             ("marketRateDocumentName", "marketRateDocCode")),
+    "financialOpeningSummary": (("summaryDoc", "docCode"), ("boqFileName", "boqDocCode"),
+                                ("qcbsFileName", "qcbsDocCode")),
+    "financialEvalSummary": (("financeUploadedFileName", "docCode"),),
+    "aocDetails": (("fileName", "docCode"),),
+    "auctionConcludeDocuments": (("fileName", "docCode"),),
+}
+
+
+def is_result_stage(stage):
+    return str(stage or "").strip().lower() in _RESULT_STAGES
+
+
+def summary_documents(summary):
+    """``get-tender-summary-list`` reply -> (download id, [(file name, doc code)])."""
+    summary = summary if isinstance(summary, dict) else {}
+    head = summary.get("tenderDetailListDTO") or {}
+    download_id = str(head.get("id") or "") if isinstance(head, dict) else ""
+    other = summary.get("tenderSummaryOtherDetails") or {}
+    docs = []
+    seen = set()
+    for section, pairs in _SUMMARY_DOCS.items():
+        entries = other.get(section)
+        entries = entries if isinstance(entries, list) else [entries]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for name_key, code_key in pairs:
+                name = download_file_name(entry.get(name_key))
+                code = entry.get(code_key)
+                if name and code and (name, str(code)) not in seen:
+                    seen.add((name, str(code)))
+                    docs.append((name, str(code)))
+    return download_id, docs
+
+
+def _status_row(client, tender_id, context):
+    """Search one tender ID. Returns the matching status row (dict) or None when the portal has no
+    such tender. Raises _CaptchaUnavailable when no captcha answer was accepted."""
+    portal_failed = []
+
+    def accepted(status, data):
+        return status == 200 and isinstance(data, dict) and isinstance(data.get("tenderDetailsDto", []), list)
+
+    def call(answer):
+        status, data = client.status_search(tender_id, answer)
+        if not accepted(status, data) and not _is_invalid_captcha(data):
+            portal_failed.append(data or status)
+        return status, data
+
+    data = _solve_with_captcha(client, context, call, accepted, "tender status")
+    if data is None:
+        if portal_failed:
+            raise ValueError(f"status search failed: {portal_failed[-1]}")
+        raise _CaptchaUnavailable(context)
+    rows = [r for r in (data.get("tenderDetailsDto") or []) if isinstance(r, dict)]
+    want = core.ScraperBackend.canonical_tender_id(tender_id)
+    for row in rows:
+        if core.ScraperBackend.canonical_tender_id(row.get("tenderId")) == want:
+            return row
+    return None
+
+
+def _save_status(conn, db_id, stage):
+    old = conn.execute("SELECT status FROM tenders WHERE id=?", (int(db_id),)).fetchone()
+    conn.execute("UPDATE tenders SET status=?, last_status_checked_at=? WHERE id=?",
+                 (stage, time.time(), int(db_id)))
+    core.ScraperBackend._record_field_change_if_different(conn, int(db_id), "status", old[0] if old else None, stage)
+    conn.commit()
+
+
+def _remember_work_item(conn, website_id, tender_id, work_item_id, org_name=""):
+    if not work_item_id:
+        return
+    conn.execute(
+        "INSERT INTO nggepnic_tenders (website_id, tender_id, work_item_id, org_name) VALUES (?,?,?,?) "
+        "ON CONFLICT(website_id, tender_id) DO UPDATE SET work_item_id=excluded.work_item_id",
+        (int(website_id), str(tender_id), str(work_item_id), str(org_name or "")),
+    )
+    conn.commit()
+
+
+def _download_results(client, db_id, tender_id, folder_path, work_item_id):
+    """Fetch the status page's result documents into <tender>/Results. Returns True if any is new."""
+    np = _nprocure()
+    status, summary = client.tender_summary(work_item_id)
+    if status != 200 or not isinstance(summary, dict):
+        core.log_to_gui(f"  Could not open the status details of {tender_id} (HTTP {status}).")
+        return False
+    download_id, docs = summary_documents(summary)
+    if not docs:
+        core.log_to_gui(f"  No result document available yet for {tender_id}.")
+        return False
+    base_dir = np._save_dir(tender_id, folder_path)
+    results_dir = os.path.join(base_dir, "Results")
+    os.makedirs(results_dir, exist_ok=True)
+    any_new = False
+    try:
+        for name, code in docs:
+            _present, new = _fetch_document(client, tender_id, results_dir, download_id=download_id or work_item_id,
+                                            doc_code=code, file_name=name, file_type="result")
+            any_new = any_new or new
+        if any_new:
+            storage = np.storage_runtime.active_document_storage()
+            durable = storage.folder_reference(base_dir, str(tender_id),
+                                               core.ScraperBackend.get_setting("storage_prefix", "tenders/"))
+            now_iso = datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z"
+            conn = _connect()
+            try:
+                conn.execute("UPDATE tenders SET folder_path=?, last_downloaded_at=? WHERE id=?",
+                             (durable, now_iso, int(db_id)))
+                conn.commit()
+            finally:
+                conn.close()
+            core.log_to_gui(f"Downloaded status document(s) for {tender_id} into 'Results'.")
+    finally:
+        np.storage_runtime.cleanup_scratch_folder(base_dir)
+    return any_new
+
+
+def _check_one(client, site, db_id, tender_id, folder_path, *, context, results):
+    """Status (+ result documents when ``results`` and the stage has them) for one stored tender.
+    Returns (stage or None, results_downloaded)."""
+    row = _status_row(client, tender_id, context)
+    if not row or not row.get("tenderStage"):
+        core.log_to_gui(f"No Tender Stage found for {tender_id}")
+        return None, False
+    stage = str(row["tenderStage"]).strip()
+    conn = _connect()
+    try:
+        _save_status(conn, db_id, stage)
+        _remember_work_item(conn, site["id"], tender_id, row.get("id"))
+    finally:
+        conn.close()
+    core.log_to_gui(f"Updated status for {tender_id}: {stage}")
+    if not results:
+        return stage, False
+    if not is_result_stage(stage):
+        core.log_to_gui(f"  Status '{stage}' not eligible for result docs yet.")
+        return stage, False
+    return stage, _download_results(client, db_id, tender_id, folder_path, str(row.get("id") or ""))
+
+
+def _status_targets(website_id, where_extra):
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT id, tender_id, folder_path FROM tenders WHERE website_id=? "
+            "AND TRIM(COALESCE(tender_id,''))<>'' " + where_extra, (int(website_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def _run_status_batch(site, targets, *, results, context_prefix):
+    ensure_tables()
+    client = Client(site["host"])
+    client.open_session()
+    updated = 0
+    for index, (db_id, tender_id, folder_path) in enumerate(targets):
+        tender_id = str(tender_id).strip()
+        core.log_to_gui(f"Checking: {tender_id}")
+        try:
+            stage, _got = _check_one(client, site, db_id, tender_id, folder_path,
+                                     context=f"{context_prefix} {tender_id}", results=results)
+            if stage:
+                updated += 1
+        except core.JobCancelledError:
+            raise
+        except _CaptchaUnavailable:
+            core.log_to_gui(f"Eprocure captcha could not be solved; stopping. "
+                            f"{len(targets) - index} tender(s) left for the next run.")
+            break
+        except Exception as exc:
+            core.log_to_gui(f"Error checking {tender_id}: {exc}")
+    return updated
+
+
+def check_status(website_id, archived_only=False):
+    """Same targets as the NIC status check: selected (downloaded) tenders, active or archived."""
+    site = _website(website_id)
+    if not site:
+        return 0
+    if archived_only:
+        targets = _status_targets(site["id"], "AND COALESCE(is_archived,0)=1 AND COALESCE(is_downloaded,0)=1")
+    else:
+        conn = _connect()
+        try:
+            conn.execute("UPDATE tenders SET status='' WHERE website_id=? AND COALESCE(is_archived,0)=0 "
+                         "AND COALESCE(is_downloaded,0)=0", (site["id"],))
+            conn.commit()
+        finally:
+            conn.close()
+        targets = _status_targets(site["id"], "AND COALESCE(is_archived,0)=0 AND COALESCE(is_downloaded,0)=1")
+    if not targets:
+        core.log_to_gui("No selected archived tenders to check status." if archived_only
+                        else "No selected tenders to check status.")
+        return 0
+    core.log_to_gui(f"Checking status for {len(targets)} {'selected archived' if archived_only else 'selected'} tenders...")
+    updated = _run_status_batch(site, targets, results=False, context_prefix="Status")
+    core.log_to_gui("Status check complete.")
+    return updated
+
+
+def download_results(website_id):
+    """Status + result documents for every selected (downloaded) tender."""
+    site = _website(website_id)
+    if not site:
+        core.log_to_gui(f"Website {website_id} not found.")
+        return None
+    _nprocure().storage_runtime.require_durable_cloud_storage()
+    core.ScraperBackend.ensure_download_tables()
+    targets = _status_targets(site["id"], "AND is_downloaded=1")
+    if not targets:
+        core.log_to_gui("No tenders marked for download/result check.")
+        return None
+    core.log_to_gui(f"Starting result file checks for {len(targets)} tenders...")
+    _run_status_batch(site, targets, results=True, context_prefix="Result Check")
+    core.log_to_gui("Result file check complete.")
+    return None
+
+
+def fetch_status_single(tender_db_id, client_source=False):
+    """One tender's status, then its result documents when the stage has them. Like NIC, a client
+    request counts as done once the status is saved even if no result document exists yet."""
+    try:
+        target_id = int(tender_db_id)
+    except (TypeError, ValueError):
+        core.log_to_gui("Fetch status: invalid tender selection.")
+        return False
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT website_id, tender_id, folder_path FROM tenders WHERE id=?",
+                           (target_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        core.log_to_gui("Fetch status: selected tender not found.")
+        return False
+    site = _website(row[0])
+    tender_id = str(row[1] or "").strip()
+    if not site or not tender_id:
+        core.log_to_gui("Fetch status: selected tender has no tender ID.")
+        return False
+    _nprocure().storage_runtime.require_durable_cloud_storage()
+    core.ScraperBackend.ensure_download_tables()
+    ensure_tables()
+    client = Client(site["host"])
+    client.open_session()
+    core.log_to_gui(f"Checking status: {tender_id}")
+    try:
+        stage, got = _check_one(client, site, target_id, tender_id, row[2],
+                                context=f"Status {tender_id}", results=True)
+    except _CaptchaUnavailable:
+        core.log_to_gui(f"  CAPTCHA failed for {tender_id}.")
+        return False
+    except core.JobCancelledError:
+        raise
+    except Exception as exc:
+        core.log_to_gui(f"Fetch status error for {tender_id}: {exc}")
+        return False
+    if not stage:
+        return False
+    return bool(got or client_source)
+
+
+def portal_search(website_id, tender_id, client_source=False):
+    """Search a tender ID on Eprocure's Tender Status page and save what it finds, exactly like the
+    NIC portal search (``_apply_portal_search_result``); result documents when the stage has them."""
+    site = _website(website_id)
+    if not site:
+        raise core.PortalActionUnsupported("Choose a portal to search.")
+    _nprocure().storage_runtime.require_durable_cloud_storage()
+    core.ScraperBackend.ensure_download_tables()
+    ensure_tables()
+    client = Client(site["host"])
+    client.open_session()
+    core.log_to_gui(f"Portal search: {tender_id}")
+    try:
+        row = _status_row(client, tender_id, f"Portal search {tender_id}")
+    except _CaptchaUnavailable:
+        core.log_to_gui(f"  CAPTCHA failed for {tender_id}.")
+        return False
+    except Exception as exc:
+        core.log_to_gui(f"Portal search error for {tender_id}: {exc}")
+        return False
+    if not row or not row.get("tenderStage"):
+        core.log_to_gui(f"Portal search: {tender_id} not found on this portal.")
+        return {"found": False, "tender_id": tender_id, "website_id": site["id"]}
+    stage = str(row["tenderStage"]).strip()
+    org_name = str(row.get("orgChain") or "").split("||")[0].strip()
+    fields = {
+        "Tender Title": _value(row.get("tenderTitle")),
+        "Organisation Chain": org_name,
+        "Tender Ref No": _value(row.get("tenderRefNo")),
+        "Tender Stage": stage,
+    }
+    fields = {k: ("" if v == "N/A" else v) for k, v in fields.items()}
+    tender_db_id, created, is_archived = core.ScraperBackend._apply_portal_search_result(
+        site["id"], tender_id, stage, fields, tender_link(site["host"], row.get("id")),
+    )
+    conn = _connect()
+    try:
+        _remember_work_item(conn, site["id"], str(tender_id).strip(), row.get("id"), org_name)
+    finally:
+        conn.close()
+    core.log_to_gui(
+        f"Portal search: {tender_id} -> '{stage}', "
+        f"{'added to' if created else 'updated in'} {'archive' if is_archived else 'current'} (#{tender_db_id})."
+    )
+    result_files = False
+    if is_result_stage(stage) and row.get("id"):
+        conn = _connect()
+        try:
+            folder = conn.execute("SELECT folder_path FROM tenders WHERE id=?", (tender_db_id,)).fetchone()
+        finally:
+            conn.close()
+        try:
+            result_files = _download_results(client, tender_db_id, str(tender_id).strip(),
+                                             folder[0] if folder else "", str(row["id"]))
+        except _CaptchaUnavailable:
+            core.log_to_gui("  Result documents skipped: the captcha could not be solved.")
+    return {
+        "found": True, "tender_id": tender_id, "website_id": site["id"],
+        "tender_db_id": tender_db_id, "created": created, "is_archived": is_archived,
+        "stage": stage, "fields": fields, "result_files": bool(result_files),
+    }

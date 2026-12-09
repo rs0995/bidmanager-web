@@ -1358,6 +1358,16 @@ def _init_db_schema(conn):
             ),
         )
         c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('nggepnic_eprocure_v1', '1')")
+    # One-time: point a nggepnic site's status URL at the new SPA's Tender Status page (the old
+    # /eprocure/app status page is gone; the nggepnic scraper uses the JSON API either way).
+    if not c.execute("SELECT 1 FROM app_settings WHERE key='nggepnic_status_url_v1'").fetchone():
+        c.execute(
+            "UPDATE websites SET status_url=? WHERE portal_type=? AND url LIKE ? "
+            "AND (COALESCE(status_url,'')='' OR status_url LIKE ?)",
+            ("https://eprocure.gov.in/nggepnic/#/TenderStatus", PORTAL_NGGEPNIC,
+             "%eprocure.gov.in%", "%/eprocure/app%"),
+        )
+        c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('nggepnic_status_url_v1', '1')")
 
     c.execute('''CREATE TABLE IF NOT EXISTS background_jobs (
         id TEXT PRIMARY KEY,
@@ -4125,8 +4135,7 @@ class ScraperBackend:
             log_to_gui("Status check is not supported for nProcure yet; skipped.")
             return 0
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            log_to_gui("Status check isn't ported for the new Eprocure site yet; skipped.")
-            return 0
+            return ScraperBackend._nggepnic().check_status(website_id, archived_only)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return 0
@@ -4226,8 +4235,7 @@ class ScraperBackend:
             log_to_gui("Result download is not supported for nProcure yet; skipped.")
             return None
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            log_to_gui("Result download isn't ported for the new Eprocure site yet; skipped.")
-            return None
+            return ScraperBackend._nggepnic().download_results(website_id)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return
@@ -4506,7 +4514,7 @@ class ScraperBackend:
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             raise PortalActionUnsupported("Portal search is not supported for nProcure.")
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            raise PortalActionUnsupported("Portal search isn't ported for the new Eprocure site yet.")
+            return ScraperBackend._nggepnic().portal_search(website_id, tender_id, client_source)
         conn = sqlite3.connect(DB_FILE)
         site_row = conn.execute("SELECT status_url FROM websites WHERE id=?", (website_id,)).fetchone()
         conn.close()
@@ -4568,7 +4576,7 @@ class ScraperBackend:
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NPROCURE:
             raise PortalActionUnsupported("Status checks are not supported for nProcure tenders yet.")
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NGGEPNIC:
-            raise PortalActionUnsupported("Status checks aren't ported for the new Eprocure site yet.")
+            return ScraperBackend._nggepnic().fetch_status_single(tender_db_id, client_source)
         # client_source: a mobile-app request. Once the status was read and saved the
         # job counts as done even if no result documents exist yet -- returning False
         # made the runner retry (captcha + browser session each time) for nothing.

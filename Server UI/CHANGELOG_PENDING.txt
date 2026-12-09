@@ -13,3 +13,6 @@
 2026-12-09 18:38
 - Every manual CAPTCHA now sends a phone push: scheduled/console jobs go to org admins (or setting captcha_push_user_ids), who can answer in Bidwise.
 - Eprocure (new site): tender document downloads work (one captcha per file; work item documents as one zip).
+----
+2026-12-09 19:19
+- Eprocure (new site): Check Status, Fetch Status, Download Results and Portal Search work again (one captcha per tender; result documents saved under Results).

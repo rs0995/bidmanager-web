@@ -424,7 +424,7 @@ class NggepnicTenderTests(unittest.TestCase):
         nggepnic.fetch_tenders(self.website_id)
         self.assertEqual(self.portal.detail_calls, [])
 
-    def test_unported_actions_still_no_op(self):
+    def test_status_actions_with_nothing_selected(self):
         self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
         self.assertIsNone(core.ScraperBackend.download_tender_results_logic(self.website_id))
 
@@ -581,7 +581,151 @@ class NggepnicDownloadTests(unittest.TestCase):
         self.assertEqual(self.portal.unlocks, [])
 
 
+class StatusPortal(DownloadPortal):
+    """DownloadPortal plus the Tender Status search (captcha per search) and the summary view."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.stages = {}              # tender id -> (work item id, stage)
+        self.status_calls = []        # request bodies (without captcha)
+        self.summaries = {}           # work item id -> summary reply
+
+    def __call__(self, client, method, path, retry=True, **kwargs):
+        if path == nggepnic.EP_STATUS_LIST:
+            body = dict(kwargs["json"])
+            captcha = body.pop("captcha", None)
+            self.status_calls.append(body)
+            if captcha != self.correct:
+                return FakeResponse(data={"status-code": 400, "error-details": {"captcha": "Invalid CAPTCHA"}},
+                                    status_code=400)
+            hit = self.stages.get(body["tenderId"])
+            rows = [] if not hit else [{"id": hit[0], "tenderId": body["tenderId"], "tenderTitle": "Road work",
+                                        "tenderRefNo": "REF/9", "orgChain": "Org X||Div", "tenderStage": hit[1]}]
+            return FakeResponse(data={"tendersCount": len(rows), "tenderDetailsDto": rows})
+        if path == nggepnic.EP_TENDER_SUMMARY:
+            wid = kwargs["json"]["workItemId"]
+            return FakeResponse(data=self.summaries.get(wid, {"tenderDetailListDTO": {"id": wid},
+                                                              "tenderSummaryOtherDetails": {}}))
+        return super().__call__(client, method, path, retry=retry, **kwargs)
+
+
+def make_summary(work_item_id):
+    return {
+        "tenderDetailListDTO": {"id": "SUM-" + work_item_id},
+        "tenderSummaryOtherDetails": {
+            "technicalOpeningSummary": [{"summaryDoc": "TechOpening.pdf", "docCode": "T1",
+                                         "viewBoq": False, "boqFileName": None}],
+            "financialOpeningSummary": {"summaryDoc": "FinOpening.pdf", "docCode": "F1",
+                                        "boqFileName": "BOQ_Comparative.xlsx", "boqDocCode": "B1"},
+            "aocDetails": {"fileName": "AOC.pdf", "docCode": "A1", "contractValue": "100"},
+            "bidsList": [{"bidderName": "X"}],
+        },
+    }
+
+
+class NggepnicStatusTests(unittest.TestCase):
+    """Step 4: status, results, portal search."""
+
+    tearDown = NggepnicTests.tearDown
+    _rows = NggepnicTests._rows
+
+    def setUp(self):
+        NggepnicDownloadTests.setUp(self)
+        portal = StatusPortal(make_orgs(125), self.tenders)
+        portal.details = self.portal.details
+        portal.corrigenda = self.portal.corrigenda
+        self.portal = portal
+        nggepnic.Client.request.side_effect = portal
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE tenders SET is_downloaded=1 WHERE website_id=?", (self.website_id,))
+        conn.commit(); conn.close()
+        self.portal.stages = {"2026_ORGA_1001_1": ("WI-ORGA-1", "AOC"),
+                              "2026_ORGA_1002_1": ("WI-ORGA-2", "Technical Evaluation")}
+        self.portal.summaries = {"WI-ORGA-1": make_summary("WI-ORGA-1")}
+
+    def _status(self, tender_id):
+        return self._rows("SELECT status FROM tenders WHERE tender_id=?", (tender_id,))[0][0]
+
+    def test_check_status_updates_selected_tenders(self):
+        self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 2)
+        self.assertEqual(self._status("2026_ORGA_1001_1"), "AOC")
+        self.assertEqual(self._status("2026_ORGA_1002_1"), "Technical Evaluation")
+        body = self.portal.status_calls[0]
+        self.assertEqual((body["tenderId"], body["isCountRequest"], body["limit"], body["offset"]),
+                         ("2026_ORGA_1001_1", True, "10", 0))
+        self.assertIsNone(body["tenderStatusValue"])
+        self.assertEqual(self.portal.unlocks, [])          # a status check fetches no documents
+
+    def test_single_status_at_aoc_downloads_result_documents(self):
+        self.assertTrue(core.ScraperBackend.fetch_tender_status_single_logic(self.db_id))
+        files = dict(self._rows("SELECT file_name, file_type FROM downloaded_files WHERE tender_id=?",
+                                ("2026_ORGA_1001_1",)))
+        self.assertEqual(files, {"TechOpening.pdf": "result", "FinOpening.pdf": "result",
+                                 "BOQ_Comparative.xlsx": "result", "AOC.pdf": "result"})
+        self.assertTrue(all(u[1]["downloadId"] == "SUM-WI-ORGA-1" for u in self.portal.unlocks))
+        # Fetched again: nothing new to unlock.
+        self.portal.unlocks.clear()
+        self.assertTrue(core.ScraperBackend.fetch_tender_status_single_logic(self.db_id, client_source=True))
+        self.assertEqual(self.portal.unlocks, [])
+
+    def test_single_status_before_results(self):
+        db2 = self._rows("SELECT id FROM tenders WHERE tender_id=?", ("2026_ORGA_1002_1",))[0][0]
+        self.assertFalse(core.ScraperBackend.fetch_tender_status_single_logic(db2))
+        self.assertTrue(core.ScraperBackend.fetch_tender_status_single_logic(db2, client_source=True))
+        self.assertEqual(self._status("2026_ORGA_1002_1"), "Technical Evaluation")
+        self.assertEqual(self.portal.unlocks, [])
+
+    def test_single_status_unknown_on_portal(self):
+        self.portal.stages = {}
+        self.assertFalse(core.ScraperBackend.fetch_tender_status_single_logic(self.db_id))
+
+    def test_download_results_through_dispatch(self):
+        core.ScraperBackend.download_tender_results_logic(self.website_id)
+        self.assertEqual(self._status("2026_ORGA_1001_1"), "AOC")
+        n = self._rows("SELECT COUNT(*) FROM downloaded_files WHERE file_type='result'")[0][0]
+        self.assertEqual(n, 4)
+
+    def test_unsolvable_captcha_stops_status_batch(self):
+        core.ScraperBackend.solve_captcha_with_ai.return_value = None
+        with mock.patch.object(core, "request_manual_captcha", return_value=None) as manual:
+            self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
+        self.assertEqual(manual.call_count, 1)
+
+    def test_portal_search_adds_new_tender_and_its_portal_id(self):
+        self.portal.stages["2026_NEW_9_1"] = ("WI-NEW", "AOC")
+        self.portal.summaries["WI-NEW"] = make_summary("WI-NEW")
+        result = core.ScraperBackend.portal_search_tender_logic(self.website_id, "2026_NEW_9_1", client_source=True)
+        self.assertTrue(result["found"])
+        self.assertTrue(result["created"])
+        self.assertTrue(result["is_archived"])             # AOC is past bidding
+        self.assertTrue(result["result_files"])
+        row = self._rows("SELECT title, org_chain, status, tender_url FROM tenders WHERE tender_id='2026_NEW_9_1'")[0]
+        self.assertEqual(row[:3], ("Road work", "Org X", "AOC"))
+        self.assertIn("tnid=WI-NEW", row[3])
+        self.assertEqual(self._rows("SELECT work_item_id FROM nggepnic_tenders WHERE tender_id='2026_NEW_9_1'")[0][0],
+                         "WI-NEW")
+
+    def test_portal_search_not_found_and_existing(self):
+        missing = core.ScraperBackend.portal_search_tender_logic(self.website_id, "NOPE_1")
+        self.assertEqual(missing["found"], False)
+        found = core.ScraperBackend.portal_search_tender_logic(self.website_id, "2026_ORGA_1002_1")
+        self.assertFalse(found["created"])
+        self.assertEqual(found["tender_db_id"], self._rows(
+            "SELECT id FROM tenders WHERE tender_id='2026_ORGA_1002_1'")[0][0])
+
+    def test_status_url_points_at_new_page(self):
+        url = self._rows("SELECT status_url FROM websites WHERE id=?", (self.website_id,))[0][0]
+        self.assertEqual(url, "https://eprocure.gov.in/nggepnic/#/TenderStatus")
+
+
 class NggepnicParsingTests(unittest.TestCase):
+    def test_summary_documents(self):
+        download_id, docs = nggepnic.summary_documents(make_summary("W"))
+        self.assertEqual(download_id, "SUM-W")
+        self.assertEqual(docs, [("TechOpening.pdf", "T1"), ("FinOpening.pdf", "F1"),
+                                ("BOQ_Comparative.xlsx", "B1"), ("AOC.pdf", "A1")])
+        self.assertEqual(nggepnic.summary_documents({}), ("", []))
+
     def test_download_file_name(self):
         f = nggepnic.download_file_name
         self.assertEqual(f("Tendernotice_1.pdf (120 KB)"), "Tendernotice_1.pdf")
