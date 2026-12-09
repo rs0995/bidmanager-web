@@ -4786,8 +4786,7 @@ class ScraperBackend:
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().download_tenders(website_id, target_db_ids, forced_mode, include_all)
         if ScraperBackend.website_portal_type(website_id) == PORTAL_NGGEPNIC:
-            log_to_gui("Document download isn't ported for the new Eprocure site yet; skipped.")
-            return None
+            return ScraperBackend._nggepnic().download_tenders(website_id, target_db_ids, forced_mode, include_all)
         if not ensure_scraper_dependencies():
             log_to_gui(scraper_dependency_message())
             return False
@@ -5267,7 +5266,7 @@ class ScraperBackend:
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NPROCURE:
             return ScraperBackend._nprocure().download_single(tender_db_id, mode)
         if ScraperBackend.tender_portal_type(tender_db_id) == PORTAL_NGGEPNIC:
-            raise PortalActionUnsupported("Downloads aren't ported for the new Eprocure site yet.")
+            return ScraperBackend._nggepnic().download_single(tender_db_id, mode)
         try:
             target_id = int(tender_db_id)
         except Exception:

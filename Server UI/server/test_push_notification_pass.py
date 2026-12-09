@@ -379,6 +379,86 @@ class PushNotificationPassTests(unittest.TestCase):
         conn.close()
         self.assertEqual(sorted(badges), [1, 1])
 
+    # -- captchas of jobs no app user started (scheduled / console) --
+
+    def _make_org(self, members):
+        conn = sqlite3.connect(core.DB_FILE)
+        for uid in members:
+            conn.execute("INSERT OR IGNORE INTO client_users (id,email,password_hash,created_at) VALUES (?,?,'x',?)",
+                         (uid, f"u{uid}@test.com", time.time()))
+        conn.execute("INSERT INTO client_orgs (id,name,join_code,created_at) VALUES (1,'Org','J1',?)", (time.time(),))
+        for uid, role in members.items():
+            conn.execute("INSERT INTO client_org_members (user_id,org_id,role,joined_at) VALUES (?,?,?,?)",
+                         (uid, 1, role, time.time()))
+        conn.commit()
+        conn.close()
+
+    def _insert_unowned_captcha(self, cid="cap-sched", expires_in=120):
+        now = time.time()
+        conn = sqlite3.connect(core.DB_FILE)
+        conn.execute(
+            "INSERT INTO captcha_requests (id,job_id,context,image_base64,status,created_at,expires_at,user_id) "
+            "VALUES (?,'job-s','Eprocure: Org A','aGVsbG8=','pending',?,?,NULL)",
+            (cid, now, now + expires_in),
+        )
+        conn.commit()
+        conn.close()
+
+    def test_captcha_recipients_default_to_active_org_admins(self):
+        self._make_org({1: "admin", 2: "member", 3: "admin"})
+        conn = sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE client_users SET status='suspended' WHERE id=3")
+        conn.commit()
+        conn.close()
+        with api_server.get_db() as conn:
+            self.assertEqual(api_server.captcha_push_recipients(conn), [1])
+
+    def test_captcha_recipients_setting_overrides_admins(self):
+        self._make_org({1: "admin", 2: "member"})
+        with mock.patch.object(core.ScraperBackend, "get_setting",
+                               side_effect=lambda k, d=None: "2, 7" if k == "captcha_push_user_ids" else d):
+            with api_server.get_db() as conn:
+                self.assertEqual(api_server.captcha_push_recipients(conn), [2, 7])
+
+    def test_unowned_job_captcha_is_pushed_to_admins_with_context(self):
+        self._make_org({1: "admin", 2: "member"})
+        self._register_device(token="admin-phone", user_id=1, app="bidwise")
+        self._register_device(token="member-phone", user_id=2, app="bidwise")
+        conn = sqlite3.connect(core.DB_FILE)
+        conn.execute("INSERT INTO background_jobs (id,action,status,created_at,payload_json) "
+                     "VALUES ('job-s','fetch_tenders','running',?,'{}')", (time.time(),))
+        conn.commit()
+        conn.close()
+        ok = api_server.apns_push.PushResult(ok=True)
+        with mock.patch.object(api_server.apns_push, "send", return_value=ok) as fake_send:
+            answer = api_server._create_and_wait_for_captcha("job-s", b"png", "Eprocure: Org A", 1.0)
+        self.assertIsNone(answer)  # nobody typed it; expired
+        self.assertEqual(fake_send.call_count, 1)
+        self.assertEqual(fake_send.call_args.args[0], "admin-phone")
+        self.assertEqual(fake_send.call_args.kwargs["thread_id"], "captcha")
+        self.assertIn("Eprocure: Org A", fake_send.call_args.kwargs["body"])
+
+    def test_admin_sees_and_answers_unowned_captcha_member_does_not(self):
+        self._make_org({1: "admin", 2: "member"})
+        self._insert_unowned_captcha()
+        self.assertIsNone(client_api.client_captcha_pending(user_id=2))
+        pending = client_api.client_captcha_pending(user_id=1)
+        self.assertEqual(pending["request_id"], "cap-sched")
+        self.assertEqual(pending["context"], "Eprocure: Org A")
+        with self.assertRaises(Exception):
+            client_api.client_answer_captcha("cap-sched", client_api.CaptchaAnswerRequest(text="X"), user_id=2)
+        result = client_api.client_answer_captcha("cap-sched", client_api.CaptchaAnswerRequest(text="AB12"), user_id=1)
+        self.assertEqual(result, {"ok": True})
+        conn = sqlite3.connect(core.DB_FILE)
+        row = conn.execute("SELECT status, response_text FROM captcha_requests WHERE id='cap-sched'").fetchone()
+        conn.close()
+        self.assertEqual(tuple(row), ("answered", "AB12"))
+
+    def test_expired_unowned_captcha_is_not_offered(self):
+        self._make_org({1: "admin"})
+        self._insert_unowned_captcha(expires_in=-5)
+        self.assertIsNone(client_api.client_captcha_pending(user_id=1))
+
     def test_answer_captcha_succeeds_for_owner_via_client_api(self):
         now = time.time()
         conn = sqlite3.connect(core.DB_FILE)

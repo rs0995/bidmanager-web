@@ -19,11 +19,17 @@ def make_orgs(n):
 
 
 class FakeResponse:
-    def __init__(self, data=None, content=b"", text="", status_code=200):
+    def __init__(self, data=None, content=b"", text="", status_code=200, headers=None):
         self._data = data
         self.content = content
         self.text = text if text else (json.dumps(data) if data is not None else "")
         self.status_code = status_code
+        self.headers = headers if headers is not None else (
+            {"Content-Type": "application/json"} if data is not None else {"Content-Type": "application/octet-stream"})
+
+    def iter_content(self, chunk_size=8192):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
 
     def json(self):
         if self._data is None:
@@ -200,7 +206,7 @@ class NggepnicTests(unittest.TestCase):
         self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
         self.assertIsNone(core.ScraperBackend.download_tender_results_logic(self.website_id))
         self.assertIsNone(core.ScraperBackend.refresh_tender_details_logic(self.website_id, []))
-        self.assertIsNone(core.ScraperBackend.download_tenders_logic(self.website_id))
+        self.assertFalse(core.ScraperBackend.download_tenders_logic(self.website_id))  # nothing to download
 
 
 def make_tender(org, n, **overrides):
@@ -420,10 +426,168 @@ class NggepnicTenderTests(unittest.TestCase):
 
     def test_unported_actions_still_no_op(self):
         self.assertEqual(core.ScraperBackend.check_tender_status_logic(self.website_id), 0)
-        self.assertIsNone(core.ScraperBackend.download_tenders_logic(self.website_id))
+        self.assertIsNone(core.ScraperBackend.download_tender_results_logic(self.website_id))
+
+
+def doc(code, name, **extra):
+    d = {"docCode": code, "documentName": name, "description": "d", "docSize": "12"}
+    d.update(extra)
+    return d
+
+
+class DownloadPortal(TenderPortal):
+    """TenderPortal plus the document unlock (captcha) + GET pair and corrigendum details."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.unlocks = []             # (path, body without captcha, captcha)
+        self.gets = []                # paths fetched
+        self.unlocked = None          # what the session may GET next
+        self.refuse_codes = set()     # docCodes the portal refuses ("download-error")
+        self.lose_unlock = False      # GET answers JSON instead of the file
+        self.corrigenda = {}          # arc id -> corrigendum-details reply
+
+    def __call__(self, client, method, path, retry=True, **kwargs):
+        if path in (nggepnic.EP_DOC_VALIDATE, nggepnic.EP_ZIP_VALIDATE):
+            body = dict(kwargs["json"])
+            captcha = body.pop("captcha", None)
+            self.unlocks.append((path, body, captcha))
+            if captcha != self.correct:
+                return FakeResponse(data={"status-code": 400, "error-details": {"captcha": "Invalid CAPTCHA"}},
+                                    status_code=400)
+            if body["docCode"] in self.refuse_codes:
+                return FakeResponse(data={"status-code": 400,
+                                          "error-details": {"download-error": "File not found."}}, status_code=400)
+            self.unlocked = (path, body["downloadId"], body["docCode"], body["fileName"])
+            return FakeResponse(data={"status": "success"})
+        if path in (nggepnic.EP_DOC_GET, nggepnic.EP_ZIP_GET):
+            self.gets.append(path)
+            if self.lose_unlock or not self.unlocked:
+                return FakeResponse(data={"error": "Session expired"})
+            _p, did, code, name = self.unlocked
+            self.unlocked = None
+            return FakeResponse(content=f"{did}|{code}|{name}".encode())
+        if path == nggepnic.EP_CORRIGENDUM_DETAILS:
+            arc = kwargs["json"]["encryptedValue"]
+            if arc in self.corrigenda:
+                return FakeResponse(data=self.corrigenda[arc])
+            return FakeResponse(data={"error": "nf"}, status_code=404)
+        return super().__call__(client, method, path, retry=retry, **kwargs)
+
+
+class NggepnicDownloadTests(unittest.TestCase):
+    """Step 3: documents."""
+
+    tearDown = NggepnicTests.tearDown
+    _rows = NggepnicTests._rows
+
+    def setUp(self):
+        NggepnicTests.setUp(self)
+        self._old_dl = core.BASE_DOWNLOAD_DIRECTORY
+        core.BASE_DOWNLOAD_DIRECTORY = os.path.join(self._tmp.name, "downloads")
+        self.addCleanup(setattr, core, "BASE_DOWNLOAD_DIRECTORY", self._old_dl)
+        self.tenders = {"tok003": [make_tender("ORGA", 1), make_tender("ORGA", 2)]}
+        self.portal = DownloadPortal(make_orgs(125), self.tenders)
+        nggepnic.Client.request.side_effect = self.portal
+        self.assertTrue(nggepnic.fetch_organisations(self.website_id))
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE organizations SET is_selected=1 WHERE website_id=? AND name='Org 003'", (self.website_id,))
+        conn.commit(); conn.close()
+        for row in self.tenders["tok003"]:
+            d = make_details(row)
+            d["tenderDetails"]["id"] = "TB-" + row["id"]
+            other = d["tenderOtherInfo"]
+            other["nitDocuments"] = [doc("N1", "Tendernotice_1.pdf (120 KB)")]
+            other["workItemDocuments"] = [doc("W1", "BOQ_1.xls", documentType="BOQ"),
+                                          doc("W2", "Drawings.pdf", documentType="Tender Documents")]
+            other["tenderCorrigendums"] = [{"corrigendumTitle": "Date extension", "corrigendumType": "DOC",
+                                            "workItemArcId": "ARC-" + row["id"]}]
+            self.portal.details[row["id"]] = d
+            self.portal.corrigenda["ARC-" + row["id"]] = {
+                "objectOne": {"tenderId": row["tenderId"]},
+                "objectTwo": [{"id": "CD-" + row["id"], "docCode": "C1", "fileHash": "Corr_1.pdf", "docSize": "3"}],
+            }
+        self.assertTrue(nggepnic.fetch_tenders(self.website_id))
+        self.portal.captcha_fetches = 0
+        self.db_id = self._rows("SELECT id FROM tenders WHERE tender_id=?", ("2026_ORGA_1001_1",))[0][0]
+
+    def _files(self, db_id=None):
+        return dict(self._rows("SELECT file_name, file_type FROM downloaded_files WHERE tender_id=?",
+                               ("2026_ORGA_1001_1",)))
+
+    def test_single_download_unlocks_each_file_and_stores_them(self):
+        self.assertTrue(core.ScraperBackend.download_single_tender_logic(self.db_id, "full"))
+        self.assertEqual(self._files(), {"Tendernotice_1.pdf": "document", "2026_ORGA_1001_1.zip": "document",
+                                         "Corr_1.pdf": "corrigendum"})
+        paths = [u[0] for u in self.portal.unlocks]
+        self.assertEqual(paths, [nggepnic.EP_DOC_VALIDATE, nggepnic.EP_ZIP_VALIDATE, nggepnic.EP_DOC_VALIDATE])
+        nit, zipped, corr = (u[1] for u in self.portal.unlocks)
+        self.assertEqual(nit, {"downloadId": "TB-WI-ORGA-1", "docCode": "N1", "fileName": "Tendernotice_1.pdf",
+                               "packetType": ""})
+        self.assertEqual(zipped, {"downloadId": "TB-WI-ORGA-1", "docCode": "W1", "fileName": "", "packetType": ""})
+        self.assertEqual(corr["downloadId"], "CD-WI-ORGA-1")
+        self.assertEqual(self.portal.captcha_fetches, 3)  # one captcha per file
+        status = self._rows("SELECT download_status, is_downloaded, corrigendum_count FROM tenders WHERE id=?",
+                            (self.db_id,))[0]
+        self.assertEqual(status, ("complete", 1, 1))
+
+    def test_stored_files_are_skipped_until_redownload(self):
+        core.ScraperBackend.download_single_tender_logic(self.db_id, "full")
+        self.portal.unlocks.clear()
+        self.assertTrue(core.ScraperBackend.download_single_tender_logic(self.db_id, "update"))
+        self.assertEqual(self.portal.unlocks, [])
+        self.assertTrue(core.ScraperBackend.download_single_tender_logic(self.db_id, "redownload"))
+        self.assertEqual(len(self.portal.unlocks), 3)
+
+    def test_changed_work_item_documents_refetch_the_zip(self):
+        core.ScraperBackend.download_single_tender_logic(self.db_id, "full")
+        self.portal.unlocks.clear()
+        other = self.portal.details["WI-ORGA-1"]["tenderOtherInfo"]
+        other["workItemDocuments"].append(doc("W3", "Addendum.pdf"))
+        core.ScraperBackend.download_single_tender_logic(self.db_id, "update")
+        self.assertEqual([u[0] for u in self.portal.unlocks], [nggepnic.EP_ZIP_VALIDATE])
+
+    def test_portal_refusal_marks_partial_and_continues(self):
+        self.portal.refuse_codes = {"N1"}
+        self.assertTrue(core.ScraperBackend.download_single_tender_logic(self.db_id, "full"))
+        self.assertEqual(set(self._files()), {"2026_ORGA_1001_1.zip", "Corr_1.pdf"})
+        self.assertEqual(self._rows("SELECT download_status FROM tenders WHERE id=?", (self.db_id,))[0][0],
+                         "partial")
+
+    def test_lost_unlock_is_not_stored_as_a_file(self):
+        self.portal.lose_unlock = True
+        core.ScraperBackend.download_single_tender_logic(self.db_id, "full")
+        self.assertEqual(self._files(), {})
+        self.assertEqual(self._rows("SELECT download_status FROM tenders WHERE id=?", (self.db_id,))[0][0],
+                         "partial")
+
+    def test_unsolvable_captcha_stops_the_whole_run(self):
+        core.ScraperBackend.solve_captcha_with_ai.return_value = None
+        with mock.patch.object(core, "request_manual_captcha", return_value=None) as manual:
+            self.assertTrue(core.ScraperBackend.download_tenders_logic(self.website_id, include_all=True))
+        self.assertEqual(manual.call_count, 1)        # asked once, then the run stopped
+        self.assertEqual(self._files(), {})
+        statuses = [r[0] for r in self._rows("SELECT download_status FROM tenders WHERE website_id=? ORDER BY id",
+                                             (self.website_id,))]
+        self.assertEqual(statuses[0], "partial")
+        self.assertEqual(statuses[1], "not_downloaded")  # never touched
+
+    def test_unknown_portal_id_fails_cleanly(self):
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("DELETE FROM nggepnic_tenders")
+        conn.commit(); conn.close()
+        self.assertTrue(core.ScraperBackend.download_single_tender_logic(self.db_id, "full"))
+        self.assertEqual(self._rows("SELECT download_status FROM tenders WHERE id=?", (self.db_id,))[0][0], "failed")
+        self.assertEqual(self.portal.unlocks, [])
 
 
 class NggepnicParsingTests(unittest.TestCase):
+    def test_download_file_name(self):
+        f = nggepnic.download_file_name
+        self.assertEqual(f("Tendernotice_1.pdf (120 KB)"), "Tendernotice_1.pdf")
+        self.assertEqual(f("BOQ.xls"), "BOQ.xls")
+        self.assertIsNone(f("no extension"))
+
     def test_dates(self):
         n = nggepnic.normalize_date
         self.assertEqual(n("08-Dec-2026 06:00 PM"), "08-Dec-2026 06:00 PM")

@@ -2442,21 +2442,43 @@ def _requeue_or_fail_job(job_id: str, error_message: str, logs: list[str]) -> bo
     return False
 
 
-def _push_captcha_needed(user_id: int, request_id: str) -> None:
-    """Real APNs push the moment a CAPTCHA request row is created for a
-    client-initiated job -- deliberately NOT routed through addAlert()'s
-    client-side path (no push-received listener anywhere calls addAlert, so
-    this never shows up in the Alerts tab/feed, by construction, not by a
-    special-case filter). Best-effort."""
+def captcha_push_recipients(conn) -> list[int]:
+    """Who answers CAPTCHAs of jobs no app user started (scheduled runs, the
+    admin console): setting `captcha_push_user_ids` (comma-separated client
+    user ids) when set, otherwise every active org admin."""
+    raw = str(core.ScraperBackend.get_setting("captcha_push_user_ids", "") or "")
+    ids = [int(p) for p in re.split(r"[\s,;]+", raw) if p.strip().isdigit()]
+    if not ids:
+        ids = [int(r[0]) for r in conn.execute(
+            "SELECT DISTINCT m.user_id FROM client_org_members m "
+            "JOIN client_users u ON u.id = m.user_id "
+            "WHERE m.role='admin' AND u.status='active'"
+        ).fetchall()]
+    return sorted(set(ids))
+
+
+def _push_captcha_needed(user_ids, request_id: str, context: str = "") -> None:
+    """Real APNs push the moment a CAPTCHA request row is created -- to the
+    user who started the job, or for unowned jobs to captcha_push_recipients().
+    Deliberately NOT routed through addAlert()'s client-side path (no
+    push-received listener anywhere calls addAlert, so this never shows up in
+    the Alerts tab/feed, by construction, not by a special-case filter).
+    Best-effort."""
+    what = str(context or "").strip()
+    body = (f"{what[:120]}: solve the CAPTCHA to continue." if what and what != "captcha"
+            else "A job needs a CAPTCHA solved to continue.")
     try:
+        ids = [int(u) for u in (user_ids if isinstance(user_ids, (list, tuple, set)) else [user_ids])]
+        if not ids:
+            return
+        marks = ",".join("?" * len(ids))
         with get_db() as conn:
             tokens = conn.execute(
-                "SELECT token, app, apns_env FROM client_push_tokens WHERE user_id=?", (user_id,)
+                f"SELECT token, app, apns_env FROM client_push_tokens WHERE user_id IN ({marks})", ids
             ).fetchall()
         for token, app, apns_env in tokens:
             apns_push.send(
-                token, title="CAPTCHA needed",
-                body="One of your jobs needs a CAPTCHA solved to continue.",
+                token, title="CAPTCHA needed", body=body,
                 thread_id="captcha", extra={"captchaId": request_id},
                 badge=_bump_badge(token),
                 app=app, environment=apns_env,
@@ -4496,7 +4518,16 @@ def _create_and_wait_for_captcha(job_id: str, image_data, context: str, timeout:
         )
         conn.commit()
     if user_id:
-        _push_captcha_needed(int(user_id), request_id)
+        _push_captcha_needed([int(user_id)], request_id, context)
+    else:
+        # Scheduled / console jobs: nobody asked, so the captcha admins get it
+        # (and see it on /client/captcha/pending, which shows them unowned rows).
+        try:
+            with get_db() as conn:
+                recipients = captcha_push_recipients(conn)
+        except Exception:
+            recipients = []
+        _push_captcha_needed(recipients, request_id, context)
 
     while time.time() < expires:
         core.check_job_cancelled()

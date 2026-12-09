@@ -9,3 +9,7 @@
 - Backend build no longer excludes Python's unittest module, which the scrapers' Google API libraries need to load in the packaged app.
 ----
 2026-12-09 04:25 Eprocure (new site): Fetch Tenders and Refresh Details now work. Each organisation needs one captcha (auto-solved, or typed in by you), then all its tenders are read with value, EMD, location, category and corrigendum count. Status checks and document downloads for Eprocure are still to come.
+----
+2026-12-09 18:38
+- Every manual CAPTCHA now sends a phone push: scheduled/console jobs go to org admins (or setting captcha_push_user_ids), who can answer in Bidwise.
+- Eprocure (new site): tender document downloads work (one captcha per file; work item documents as one zip).

@@ -25,8 +25,17 @@ Step 2 = tenders (``fetch_tenders``): for each selected organisation,
 in the browser, the first page needs a fresh captcha (same AI-then-manual solver); further pages
 do not. Details come from ``POST /home/tender-info-details`` ``{workItemId}`` without a captcha, and
 only for new or changed tenders (``nggepnic_tenders`` keeps the work-item id and a listing
-signature). ``refresh_details`` re-reads details from the stored work-item ids. Status checks,
-results and document downloads are not ported yet.
+signature). ``refresh_details`` re-reads details from the stored work-item ids.
+
+Step 3 = documents (``download_tenders`` / ``download_single``): the detail reply lists the files.
+Each one is unlocked with ``POST /download/document/validate`` ``{downloadId, docCode, fileName,
+packetType, captcha}`` (a fresh captcha per file, same solver) and then fetched with a plain
+``GET /download/document`` on the same session. NIT / pre-bid documents go one by one; the work
+item documents come as one section zip (``/download/downloadZipDocuments/validate`` then
+``GET /download/document/ZipDocuments``), stored as ``<tender id>.zip`` like NIC. Corrigendum
+documents are read from ``POST /home/corrigendum-details`` per corrigendum (best effort). Storage,
+de-duplication and the tender's download columns reuse ``scrapers/nprocure.py``.
+Status checks and results are not ported yet.
 
 Persistence reuses the shared ``organizations`` table the way ``scrapers/nprocure.py`` does, so
 selections and bookmarks (matched by organisation name) are preserved.
@@ -35,8 +44,11 @@ selections and bookmarks (matched by organisation name) are preserved.
 from __future__ import annotations
 
 import datetime
+import hashlib
+import os
+import re
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
 
@@ -56,6 +68,12 @@ EP_CAPTCHA = "/captcha/generate"
 EP_ORG_LIST = "/rightmenu/tenders-organisation-list"
 EP_TENDER_LIST = "/rightmenu/tender-list-by-organisation"
 EP_TENDER_DETAILS = "/home/tender-info-details"
+EP_CORRIGENDUM_DETAILS = "/home/corrigendum-details"
+# Documents: POST the validate call (with a captcha), then GET the file on the same session.
+EP_DOC_VALIDATE = "/download/document/validate"
+EP_DOC_GET = "/download/document"
+EP_ZIP_VALIDATE = "/download/downloadZipDocuments/validate"
+EP_ZIP_GET = "/download/document/ZipDocuments"
 
 _ORG_PAGE_URL = "https://eprocure.gov.in/nggepnic/#/TendersByOrganisation"
 # The SPA's shareable tender link: validates the id, then opens the tender's detail page.
@@ -163,6 +181,22 @@ class Client:
     def tender_details(self, work_item_id):
         """A tender's detail page data (no captcha). Returns (status_code, parsed_json)."""
         return self._post_json(EP_TENDER_DETAILS, {"workItemId": str(work_item_id)})
+
+    def corrigendum_details(self, arc_id, corrigendum_type):
+        """One corrigendum's page data (no captcha). Returns (status_code, parsed_json)."""
+        return self._post_json(EP_CORRIGENDUM_DETAILS,
+                               {"encryptedValue": str(arc_id), "stringValue": str(corrigendum_type or "")})
+
+    def validate_download(self, *, download_id, doc_code, file_name, captcha, zipped=False):
+        """Unlock one file (or a section zip) for this session. Returns (status_code, parsed_json)."""
+        body = {
+            "downloadId": str(download_id),
+            "docCode": str(doc_code),
+            "fileName": "" if zipped else str(file_name),
+            "packetType": "",
+            "captcha": captcha,
+        }
+        return self._post_json(EP_ZIP_VALIDATE if zipped else EP_DOC_VALIDATE, body)
 
     def _post_json(self, path, body):
         resp = self.request("POST", path, json=body)
@@ -958,3 +992,322 @@ def refresh_details(website_id, target_db_ids):
         return db_errors == 0
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Documents (step 3)
+# ---------------------------------------------------------------------------
+def _nprocure():
+    from scrapers import nprocure  # shared storage / ledger / result helpers
+    return nprocure
+
+
+def download_file_name(document_name):
+    """The SPA's file name rule: cut everything after the extension ("a.pdf (12 KB)" -> "a.pdf").
+    None when the name has no extension (the browser refuses those too)."""
+    name = str(document_name or "").strip()
+    match = re.search(r"\.([A-Za-z0-9]+)\s*(?:\(|$)", name)
+    if not match:
+        return None
+    ext = match.group(1)
+    return name.split("." + ext)[0] + "." + ext
+
+
+def _doc_list(section):
+    if isinstance(section, list):
+        return [d for d in section if isinstance(d, dict)]
+    if isinstance(section, dict):
+        for value in section.values():
+            if isinstance(value, list):
+                return [d for d in value if isinstance(d, dict)]
+    return []
+
+
+def _corrigendum_entries(other):
+    """``tenderCorrigendums`` -> [(workItemArcId, corrigendumType, title)]."""
+    out = []
+    for item in _doc_list((other or {}).get("tenderCorrigendums")):
+        arc = item.get("workItemArcId") or item.get("corrId") or item.get("id")
+        if arc:
+            out.append((str(arc), str(item.get("corrigendumType") or ""), str(item.get("corrigendumTitle") or "")))
+    return out
+
+
+def _walk_corrigendum_docs(node, fallback_id, found):
+    """Every dict carrying a ``docCode`` and a file name, wherever the corrigendum type puts it."""
+    if isinstance(node, list):
+        for item in node:
+            _walk_corrigendum_docs(item, fallback_id, found)
+        return
+    if not isinstance(node, dict):
+        return
+    code = node.get("docCode")
+    name = node.get("fileName") or node.get("documentName") or node.get("fileHash")
+    if code and name:
+        download_id = node.get("id") or node.get("workItemArcId") or node.get("corrId") or fallback_id
+        found.append({"download_id": str(download_id), "doc_code": str(code), "name": str(name)})
+    for value in node.values():
+        if isinstance(value, (list, dict)):
+            _walk_corrigendum_docs(value, fallback_id, found)
+
+
+def _source_url(client, path, **params):
+    """A stable per-file fingerprint for the ledger (changes when the portal's file changes)."""
+    return f"{client.api_base}{path}?{urlencode(sorted(params.items()))}"
+
+
+class _Fetcher:
+    """Adapts Client to nprocure._download_file's ``request(method, absolute_url)``, and refuses a
+    JSON reply (the portal answers an unlocked-file GET with JSON when the unlock was lost)."""
+
+    def __init__(self, client, get_path):
+        self.client = client
+        self.get_path = get_path
+
+    def request(self, method, _url, **kwargs):
+        kwargs.pop("timeout", None)
+        response = self.client.request(method, self.get_path, retry=False, **kwargs)
+        if response.status_code >= 400:
+            raise ValueError(f"portal answered HTTP {response.status_code}")
+        ctype = str((getattr(response, "headers", None) or {}).get("Content-Type", "")).lower()
+        if "json" in ctype or "text/html" in ctype:
+            raise ValueError("portal sent a page instead of the file (the unlock did not hold)")
+        return response
+
+
+def _unlock(client, context, *, download_id, doc_code, file_name, zipped):
+    """True once the file is unlocked; False if the portal refused it. Raises _CaptchaUnavailable
+    when no captcha answer was accepted (the run stops instead of asking again for every file)."""
+    portal_refused = []
+
+    def call(answer):
+        status, data = client.validate_download(download_id=download_id, doc_code=doc_code,
+                                                file_name=file_name, captcha=answer, zipped=zipped)
+        if not accepted(status, data) and not _is_invalid_captcha(data):
+            portal_refused.append(data or status)
+        return status, data
+
+    def accepted(status, data):
+        if status != 200:
+            return False
+        if isinstance(data, dict) and (data.get("error-details") or str(data.get("status-code", "200")) not in ("200", "")):
+            return False
+        return True
+
+    result = _solve_with_captcha(client, context, call, accepted, "document unlock")
+    if result is not None:
+        return True
+    if portal_refused:
+        return False
+    raise _CaptchaUnavailable(context)
+
+
+def _fetch_document(client, tender_id, save_dir, *, download_id, doc_code, file_name, file_type, zipped=False,
+                    fingerprint=None):
+    """Unlock + fetch one file unless it is already stored. Returns (present, newly_downloaded)."""
+    np = _nprocure()
+    get_path = EP_ZIP_GET if zipped else EP_DOC_GET
+    url = _source_url(client, get_path, downloadId=download_id, docCode=fingerprint or doc_code)
+    file_path = os.path.join(save_dir, np._safe_file_name(file_name))
+    if core.ScraperBackend.should_skip_file(tender_id, os.path.basename(file_path), file_path,
+                                            source_url=url, file_type=file_type):
+        return True, False
+    context = f"Eprocure download {tender_id}: {os.path.basename(file_path)}"
+    if not _unlock(client, context, download_id=download_id, doc_code=doc_code, file_name=file_name, zipped=zipped):
+        core.log_to_gui(f"    Could not unlock {os.path.basename(file_path)} (captcha or portal refusal).")
+        return False, False
+    if np._download_file(_Fetcher(client, get_path), url, file_path, tender_id, file_type):
+        label = "Corrigendum" if file_type == "corrigendum" else ("Zip file" if zipped else "Document")
+        core.log_to_gui(f"    Downloaded {label}: {os.path.basename(file_path)}")
+        return True, True
+    return False, False
+
+
+def _work_item_id(conn, website_id, tender_id):
+    row = conn.execute(
+        "SELECT work_item_id FROM nggepnic_tenders WHERE website_id=? AND tender_id=?",
+        (int(website_id), str(tender_id)),
+    ).fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def _download_one(client, site, db_id, tender_id, existing_folder, work_item_id):
+    np = _nprocure()
+    save_dir = np._save_dir(tender_id, existing_folder)
+    core.log_to_gui(f"Processing: {tender_id}...")
+    try:
+        if not work_item_id:
+            raise ValueError("portal id unknown; fetch this organisation's tenders first")
+        status, data = client.tender_details(work_item_id)
+        if status != 200 or not isinstance(data, dict) or not data.get("tenderOtherInfo"):
+            raise ValueError(f"could not read the tender's documents (HTTP {status})")
+        head = data.get("tenderDetails") or {}
+        other = data.get("tenderOtherInfo") or {}
+        download_id = str(head.get("id") or work_item_id)
+        safe_id = re.sub(r'[\\/*?:"<>|]', "", str(tender_id))
+
+        wanted = 0
+        present = 0
+        any_new = False
+
+        def take(result):
+            nonlocal wanted, present, any_new
+            wanted += 1
+            present += 1 if result[0] else 0
+            any_new = any_new or result[1]
+
+        # NIT and pre-bid documents: one by one.
+        for section in ("nitDocuments", "preBidMeetingDocuments"):
+            for doc in _doc_list(other.get(section)):
+                name = download_file_name(doc.get("documentName"))
+                if not name or not doc.get("docCode"):
+                    continue
+                take(_fetch_document(client, tender_id, save_dir, download_id=download_id,
+                                     doc_code=doc["docCode"], file_name=name, file_type="document"))
+        # Work item documents: one section zip (one captcha), like NIC's "<tender id>.zip".
+        work_docs = _doc_list(other.get("workItemDocuments")) or _doc_list(other.get("ndaDocuments"))
+        work_docs = [d for d in work_docs if d.get("docCode")]
+        if work_docs:
+            codes = ",".join(sorted(str(d["docCode"]) for d in work_docs))
+            take(_fetch_document(client, tender_id, save_dir, download_id=download_id,
+                                 doc_code=work_docs[0]["docCode"], file_name=f"{safe_id}.zip",
+                                 file_type="document", zipped=True,
+                                 fingerprint=hashlib.sha1(codes.encode()).hexdigest()[:16]))
+        # Corrigendum documents (best effort: the reply shape varies by corrigendum type).
+        corrigenda = _corrigendum_entries(other)
+        for arc_id, corr_type, _title in corrigenda:
+            c_status, c_data = client.corrigendum_details(arc_id, corr_type)
+            if c_status != 200 or not isinstance(c_data, (dict, list)):
+                core.log_to_gui(f"    Could not read corrigendum {arc_id} (HTTP {c_status}).")
+                wanted += 1
+                continue
+            docs = []
+            _walk_corrigendum_docs(c_data, arc_id, docs)
+            seen = set()
+            for doc in docs:
+                name = download_file_name(doc["name"])
+                key = (doc["download_id"], doc["doc_code"])
+                if not name or key in seen:
+                    continue
+                seen.add(key)
+                take(_fetch_document(client, tender_id, save_dir, download_id=doc["download_id"],
+                                     doc_code=doc["doc_code"], file_name=name, file_type="corrigendum"))
+
+        if not wanted:
+            core.log_to_gui(f"  No documents listed on the portal for {tender_id}.")
+        complete = bool(wanted) and present == wanted
+        corrigendum_count = _count_of(other.get("tenderCorrigendums"))
+        np._record_result(db_id, tender_id, save_dir, complete, any_new, corrigendum_count)
+        return complete
+    except core.JobCancelledError:
+        raise
+    except _CaptchaUnavailable:
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE tenders SET download_status='partial', last_update_checked_at=?, "
+                "last_download_error='Eprocure captcha not solved' WHERE id=?",
+                (time.time(), int(db_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        raise
+    except Exception as exc:
+        core.log_to_gui(f"Error downloading {tender_id}: {exc}")
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE tenders SET download_status='failed', last_update_checked_at=?, last_download_error=? "
+                "WHERE id=?",
+                (time.time(), str(exc), int(db_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return False
+    finally:
+        _nprocure().storage_runtime.cleanup_scratch_folder(save_dir)
+
+
+def download_tenders(website_id, target_db_ids=None, forced_mode=None, include_all=False):
+    """Same target rules as nProcure / NIC. Every mode lists the portal's files and fetches what is
+    not stored yet ('redownload' re-fetches all). Each file needs its own captcha."""
+    np = _nprocure()
+    np.storage_runtime.require_durable_cloud_storage()
+    core.ScraperBackend.ensure_download_tables()
+    ensure_tables()
+    site = _website(website_id)
+    if not site:
+        core.log_to_gui(f"Website {website_id} not found.")
+        return False
+    ids = []
+    for value in target_db_ids or []:
+        try:
+            ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    where = "t.website_id=? AND COALESCE(t.is_archived,0)=0"
+    params = [site["id"]]
+    if ids:
+        where += f" AND t.id IN ({','.join('?' for _ in ids)})"
+        params.extend(ids)
+    elif not include_all:
+        where += " AND COALESCE(t.is_downloaded,0)=1"
+    conn = _connect()
+    try:
+        targets = conn.execute(
+            "SELECT t.id, t.tender_id, t.folder_path, g.work_item_id FROM tenders t "
+            "LEFT JOIN nggepnic_tenders g ON g.website_id=t.website_id AND g.tender_id=t.tender_id "
+            f"WHERE {where}", tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not targets:
+        core.log_to_gui("No tenders marked for download.")
+        return False
+    core.log_to_gui(f"Starting download for {len(targets)} tenders...")
+    client = Client(site["host"])
+    client.open_session()
+    failed = 0
+    for index, (db_id, tender_id, folder_path, work_item_id) in enumerate(targets):
+        try:
+            if not _download_one(client, site, db_id, str(tender_id), folder_path, str(work_item_id or "")):
+                failed += 1
+        except _CaptchaUnavailable:
+            left = len(targets) - index
+            core.log_to_gui(f"Eprocure captcha could not be solved; stopping. {left} tender(s) left for the next run.")
+            failed += left
+            break
+    core.log_to_gui(f"Download process finished ({len(targets) - failed}/{len(targets)} complete).")
+    return True
+
+
+def download_single(tender_db_id, mode):
+    try:
+        target_id = int(tender_db_id)
+    except (TypeError, ValueError):
+        core.log_to_gui("Download: invalid tender selection.")
+        return False
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT website_id, COALESCE(is_archived,0) FROM tenders WHERE id=?", (target_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        core.log_to_gui("Download: selected tender not found.")
+        return False
+    if int(row[1] or 0) != 0:
+        core.log_to_gui("Download: selected tender is archived; only active tenders are allowed.")
+        return False
+    forced = str(mode or "").strip().lower() == "redownload"
+    if forced:
+        core.log_to_gui(f"Re-download requested for tender #{target_id}: existing stored files will be fetched again.")
+    core._job_runtime.force_redownload = forced
+    try:
+        result = download_tenders(row[0], target_db_ids=[target_id])
+    finally:
+        core._job_runtime.force_redownload = False
+    return result is not False
