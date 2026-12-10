@@ -1368,6 +1368,25 @@ def _init_db_schema(conn):
              "%eprocure.gov.in%", "%/eprocure/app%"),
         )
         c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('nggepnic_status_url_v1', '1')")
+    # One-time: MahaTenders, ETenders and Rajasthan moved to the same new NIC app as Eprocure
+    # (served at the site root, "/#/..."); their old /nicgep/app and /eprocure/app pages no longer
+    # list tenders. Switch those website rows to nggepnic with the new page URLs. Tenders, selections
+    # and files are kept (matched by tender ID / organisation name).
+    if not c.execute("SELECT 1 FROM app_settings WHERE key='nggepnic_nic_sites_v1'").fetchone():
+        for nic_host in ("mahatenders.gov.in", "etenders.gov.in", "eproc.rajasthan.gov.in"):
+            c.execute(
+                "UPDATE websites SET portal_type=?, url=?, status_url=? "
+                "WHERE COALESCE(portal_type,'nic')=? AND (url LIKE ? OR url LIKE ?)",
+                (
+                    PORTAL_NGGEPNIC,
+                    f"https://{nic_host}/#/TendersByOrganisation",
+                    f"https://{nic_host}/#/TenderStatus",
+                    PORTAL_NIC,
+                    f"%://{nic_host}/%",
+                    f"%://{nic_host}",
+                ),
+            )
+        c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('nggepnic_nic_sites_v1', '1')")
 
     c.execute('''CREATE TABLE IF NOT EXISTS background_jobs (
         id TEXT PRIMARY KEY,

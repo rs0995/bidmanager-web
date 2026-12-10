@@ -1,4 +1,7 @@
-"""Scraper for eprocure.gov.in on its new single-page site (``/nggepnic/``).
+"""Scraper for NIC's new single-page tender site ("GePNIC 2X", ``portal_type = "nggepnic"``):
+eprocure.gov.in (at ``/nggepnic/``) and, since 2026-12, MahaTenders, ETenders and Rajasthan
+(at the site root). The API, captcha and page flow are identical on every host; only the app's
+location differs (``spa_base`` reads it from the website URL).
 
 The old GePNIC HTML page (``/eprocure/app?page=FrontEndTendersByOrganisation``) is gone;
 the site is now a Vue app backed by a JSON API at ``<host>/nggepnic_home_service``.
@@ -81,8 +84,24 @@ EP_ZIP_VALIDATE = "/download/downloadZipDocuments/validate"
 EP_ZIP_GET = "/download/document/ZipDocuments"
 
 _ORG_PAGE_URL = "https://eprocure.gov.in/nggepnic/#/TendersByOrganisation"
+# The other NIC portals (MahaTenders, ETenders, Rajasthan, ...) serve the same app at the site root.
+NIC_SPA_HOSTS = ("mahatenders.gov.in", "etenders.gov.in", "eproc.rajasthan.gov.in")
 # The SPA's shareable tender link: validates the id, then opens the tender's detail page.
-_TENDER_LINK = "https://{host}/nggepnic/#/FrontEndTenderDetailsExternal?tnid={work_item_id}"
+_TENDER_LINK = "{spa}#/FrontEndTenderDetailsExternal?tnid={work_item_id}"
+
+
+def spa_base(url, host=None):
+    """Where the site's single-page app lives: the part of the website URL before ``#``
+    ("https://eprocure.gov.in/nggepnic/", "https://mahatenders.gov.in/")."""
+    url = str(url or "").strip()
+    host = host or urlparse(url).netloc or DEFAULT_HOST
+    if "#" in url:
+        base = url.split("#", 1)[0]
+    elif host == DEFAULT_HOST:
+        base = f"https://{host}/nggepnic/"
+    else:
+        base = f"https://{host}/"
+    return base if base.endswith("/") else base + "/"
 
 
 # ---------------------------------------------------------------------------
@@ -91,14 +110,15 @@ _TENDER_LINK = "https://{host}/nggepnic/#/FrontEndTenderDetailsExternal?tnid={wo
 class Client:
     """One polite JSON session for a job, with the headers the SPA sends."""
 
-    def __init__(self, base_host: str):
+    def __init__(self, base_host: str, spa: str = None):
         self.host = (base_host or DEFAULT_HOST).strip().rstrip("/")
         self.origin = f"https://{self.host}"
+        self.spa = spa or spa_base("", self.host)
         self.api_base = f"{self.origin}/{API_WARNAME}"
         self.session = core._new_scraper_session() or requests.Session()
         self.session.headers.update({
             "Origin": self.origin,
-            "Referer": f"{self.origin}/nggepnic/",
+            "Referer": self.spa,
             "Accept": "application/json, text/plain, */*",
         })
         self.delay_s = core.setting_int("nggepnic_request_delay_ms", 600, minimum=0, maximum=10000) / 1000.0
@@ -279,7 +299,8 @@ def _website(website_id):
         return None
     url = str(row[2] or "").strip()
     host = urlparse(url).netloc or DEFAULT_HOST
-    return {"id": int(row[0]), "name": str(row[1] or ""), "host": host, "url": url or _ORG_PAGE_URL}
+    return {"id": int(row[0]), "name": str(row[1] or ""), "host": host, "url": url or _ORG_PAGE_URL,
+            "spa": spa_base(url, host)}
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +411,7 @@ def fetch_organisations(website_id):
     context = f"Eprocure organisations ({site['name']})" if site.get("name") else "Eprocure organisations"
     core.log_to_gui("Fetching organisations from the new Eprocure site…")
     try:
-        client = Client(site["host"])
+        client = Client(site["host"], site["spa"])
         client.open_session()
 
         first = _solved_first_page(client, site, context)
@@ -613,10 +634,15 @@ def detail_fields(data):
     }
 
 
-def tender_link(host, work_item_id):
+def tender_link(site, work_item_id):
+    """The SPA's shareable tender link. ``site`` is a _website() dict (or a bare host)."""
+    if isinstance(site, dict):
+        spa, page = site.get("spa") or spa_base(site.get("url"), site.get("host")), site.get("url")
+    else:
+        spa, page = spa_base("", site or DEFAULT_HOST), None
     if not work_item_id:
-        return _ORG_PAGE_URL
-    return _TENDER_LINK.format(host=host or DEFAULT_HOST, work_item_id=work_item_id)
+        return page or spa + "#/TendersByOrganisation"
+    return _TENDER_LINK.format(spa=spa, work_item_id=work_item_id)
 
 
 def _build_tuple(site, org_name, row, details, existing):
@@ -642,7 +668,7 @@ def _build_tuple(site, org_name, row, details, existing):
         choose("emd"),
         choose("closing_date", row["closing"]),
         choose("opening_date", row["opening"]),
-        tender_link(site["host"], row["work_item_id"]),
+        tender_link(site, row["work_item_id"]),
         choose("location"),
         choose("tender_category"),
         choose("pre_bid_meeting_date"),
@@ -834,7 +860,7 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
         budget = [core.setting_int("nggepnic_detail_max_per_run", 400, minimum=1, maximum=100000)]
         session_expired = [False]
 
-        client = Client(site["host"])
+        client = Client(site["host"], site["spa"])
         client.open_session()
 
         db_errors = 0
@@ -983,7 +1009,7 @@ def refresh_details(website_id, target_db_ids):
         if not targets:
             core.log_to_gui("No Eprocure tenders to refresh (fetch tenders first so their portal ids are known).")
             return None
-        client = Client(site["host"])
+        client = Client(site["host"], site["spa"])
         client.open_session()
         by_org = {}
         for record in targets:
@@ -1289,7 +1315,7 @@ def download_tenders(website_id, target_db_ids=None, forced_mode=None, include_a
         core.log_to_gui("No tenders marked for download.")
         return False
     core.log_to_gui(f"Starting download for {len(targets)} tenders...")
-    client = Client(site["host"])
+    client = Client(site["host"], site["spa"])
     client.open_session()
     failed = 0
     for index, (db_id, tender_id, folder_path, work_item_id) in enumerate(targets):
@@ -1501,7 +1527,7 @@ def _status_targets(website_id, where_extra):
 
 def _run_status_batch(site, targets, *, results, context_prefix):
     ensure_tables()
-    client = Client(site["host"])
+    client = Client(site["host"], site["spa"])
     client.open_session()
     updated = 0
     for index, (db_id, tender_id, folder_path) in enumerate(targets):
@@ -1592,7 +1618,7 @@ def fetch_status_single(tender_db_id, client_source=False):
     _nprocure().storage_runtime.require_durable_cloud_storage()
     core.ScraperBackend.ensure_download_tables()
     ensure_tables()
-    client = Client(site["host"])
+    client = Client(site["host"], site["spa"])
     client.open_session()
     core.log_to_gui(f"Checking status: {tender_id}")
     try:
@@ -1620,7 +1646,7 @@ def portal_search(website_id, tender_id, client_source=False):
     _nprocure().storage_runtime.require_durable_cloud_storage()
     core.ScraperBackend.ensure_download_tables()
     ensure_tables()
-    client = Client(site["host"])
+    client = Client(site["host"], site["spa"])
     client.open_session()
     core.log_to_gui(f"Portal search: {tender_id}")
     try:
@@ -1644,7 +1670,7 @@ def portal_search(website_id, tender_id, client_source=False):
     }
     fields = {k: ("" if v == "N/A" else v) for k, v in fields.items()}
     tender_db_id, created, is_archived = core.ScraperBackend._apply_portal_search_result(
-        site["id"], tender_id, stage, fields, tender_link(site["host"], row.get("id")),
+        site["id"], tender_id, stage, fields, tender_link(site, row.get("id")),
     )
     conn = _connect()
     try:

@@ -15,6 +15,12 @@ class TenderIntegrityTests(unittest.TestCase):
         )
         core.DB_FILE = os.path.join(self._temp_dir.name, "integrity.db")
         core.init_db()
+        # These tests exercise the NIC (Selenium) path; the seeded sites moved to the new NIC app
+        # (nggepnic), so keep website 1 as a classic NIC site here.
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE websites SET portal_type='nic' WHERE id=1")
+        conn.commit()
+        conn.close()
 
     def tearDown(self):
         core.DB_FILE = self._old_db_file

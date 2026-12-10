@@ -82,7 +82,7 @@ class NggepnicTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="bidmanager-nggepnic-", ignore_cleanup_errors=True)
         core.DB_FILE = os.path.join(self._tmp.name, "nggepnic.db")
         core.init_db()
-        self.website_id = self._rows("SELECT id FROM websites WHERE portal_type='nggepnic'")[0][0]
+        self.website_id = self._rows("SELECT id FROM websites WHERE name='Eprocure'")[0][0]
 
         self.portal = FakePortal(make_orgs(125))
         patches = [
@@ -111,16 +111,37 @@ class NggepnicTests(unittest.TestCase):
             conn.close()
 
     # --- migration / dispatch -------------------------------------------------
-    def test_migration_moves_only_eprocure(self):
+    def test_migrations_move_the_nic_sites_to_the_new_app(self):
+        rows = {r[0]: r[1:] for r in self._rows("SELECT name, portal_type, url, status_url FROM websites")}
+        self.assertEqual(rows["Eprocure"], ("nggepnic", "https://eprocure.gov.in/nggepnic/#/TendersByOrganisation",
+                                            "https://eprocure.gov.in/nggepnic/#/TenderStatus"))
+        self.assertEqual(rows["ETenders"], ("nggepnic", "https://etenders.gov.in/#/TendersByOrganisation",
+                                            "https://etenders.gov.in/#/TenderStatus"))
+        self.assertEqual(rows["MahaTenders"], ("nggepnic", "https://mahatenders.gov.in/#/TendersByOrganisation",
+                                               "https://mahatenders.gov.in/#/TenderStatus"))
+
+    def test_nic_migration_leaves_other_sites_and_runs_once(self):
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("INSERT INTO websites (name, url, status_url, portal_type) VALUES "
+                     "('Other', 'https://other.gov.in/nicgep/app?page=X', '', 'nic')")
+        conn.execute("UPDATE websites SET portal_type='nic', url='https://mahatenders.gov.in/nicgep/app' "
+                     "WHERE name='MahaTenders'")   # an admin switched it back
+        conn.commit(); conn.close()
+        core.init_db()
         by = dict(self._rows("SELECT name, portal_type FROM websites"))
-        self.assertEqual(by["Eprocure"], "nggepnic")
-        self.assertEqual(by["ETenders"], "nic")
-        self.assertEqual(by["MahaTenders"], "nic")
-        url = self._rows("SELECT url FROM websites WHERE name='Eprocure'")[0][0]
-        self.assertEqual(url, "https://eprocure.gov.in/nggepnic/#/TendersByOrganisation")
-        # etenders also uses /eprocure/app but a different host -> untouched
-        et = self._rows("SELECT url FROM websites WHERE name='ETenders'")[0][0]
-        self.assertIn("etenders.gov.in", et)
+        self.assertEqual(by["Other"], "nic")
+        self.assertEqual(by["MahaTenders"], "nic")   # one-time: not undone again
+
+    def test_app_location_comes_from_the_website_url(self):
+        f = nggepnic.spa_base
+        self.assertEqual(f("https://eprocure.gov.in/nggepnic/#/TendersByOrganisation"), "https://eprocure.gov.in/nggepnic/")
+        self.assertEqual(f("https://mahatenders.gov.in/#/TendersByOrganisation"), "https://mahatenders.gov.in/")
+        maha = self._rows("SELECT id FROM websites WHERE name='MahaTenders'")[0][0]
+        site = nggepnic._website(maha)
+        self.assertEqual(nggepnic.tender_link(site, "77"),
+                         "https://mahatenders.gov.in/#/FrontEndTenderDetailsExternal?tnid=77")
+        self.assertEqual(nggepnic.Client(site["host"], site["spa"]).session.headers["Referer"],
+                         "https://mahatenders.gov.in/")
 
     def test_fetch_through_dispatch_saves_all(self):
         self.assertTrue(core.ScraperBackend.fetch_organisations_logic(self.website_id))

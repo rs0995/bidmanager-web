@@ -16,3 +16,6 @@
 ----
 2026-12-09 19:19
 - Eprocure (new site): Check Status, Fetch Status, Download Results and Portal Search work again (one captcha per tender; result documents saved under Results).
+----
+2026-12-10 18:56
+- MahaTenders, ETenders and Rajasthan moved to NIC's new website (like Eprocure); they had stopped picking up new tenders. They now use the new-site scraper: tenders, downloads, status and results work again (one captcha per organisation, auto-solved or pushed to your phone).

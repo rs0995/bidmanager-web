@@ -625,7 +625,7 @@ def create_website(body: WebsiteCreate):
         host = (urlparse(u if "://" in u else f"https://{u}").hostname or "").lower()
         if host.endswith("nprocure.com"):
             portal_type = core.PORTAL_NPROCURE
-        elif "/nggepnic" in u:
+        elif "/nggepnic" in u or "/#/" in u:  # NIC's new single-page app
             portal_type = core.PORTAL_NGGEPNIC
         else:
             portal_type = core.PORTAL_NIC

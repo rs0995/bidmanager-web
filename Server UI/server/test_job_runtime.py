@@ -464,6 +464,7 @@ class DurableJobRuntimeTests(unittest.TestCase):
 
                 with api.get_db() as conn:
                     wid = int(conn.execute('SELECT id FROM websites ORDER BY id LIMIT 1').fetchone()[0])
+                    conn.execute("UPDATE websites SET portal_type='nic' WHERE id=?", (wid,))  # the NIC path
                     cur = conn.execute(
                         'INSERT INTO tenders (website_id,tender_id,title) VALUES (?,?,?)',
                         (wid, 'DL-OUTCOME', 'Download outcome tender'),

@@ -559,3 +559,12 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - Now a captcha from an ownerless job is pushed to the **captcha admins**. By default these are the active **org admins**. The optional setting `captcha_push_user_ids` (comma-separated client user ids) overrides that list. The push body names the context, e.g. `"Eprocure download <tender id>: <file>: solve the CAPTCHA to continue."`, with `thread_id="captcha"` and `captchaId`.
 - `GET /client/captcha/pending` returns the user's own captchas first. For a captcha admin it then also returns ownerless captchas that haven't expired. `POST /client/captcha/{id}/answer` accepts those from a captcha admin. Other users still see only their own. The admin console's `/admin/captchas/*` is unchanged, and whichever side answers first wins.
 - **Apps:** no change needed. Bidwise already opens its Captcha screen on a `thread="captcha"` push and reads `/client/captcha/pending`.
+
+## 17. MahaTenders, ETenders and Rajasthan moved to the new NIC app too (READY 2026-12-10, not deployed yet)
+- These sites now serve the same single-page app as Eprocure, at the site root (`https://<host>/#/...`). The old `/nicgep/app` and `/eprocure/app` pages no longer list tenders. Since about 28 Nov (MahaTenders) and 5 Nov (ETenders), the NIC scraper had been "completing" with "No tender table found" and saving nothing.
+- A one-time migration (`nggepnic_nic_sites_v1`) switches those three website rows to `portal_type = "nggepnic"`, with `url = https://<host>/#/TendersByOrganisation` and `status_url = https://<host>/#/TenderStatus`.
+  - Tenders, files and bookmarks are kept. They are matched by tender ID or organisation name.
+  - Every action now uses the §13 flow: organisations, tenders, details, downloads, status, results and portal search.
+- The API is identical on every host (`https://<host>/nggepnic_home_service`). Only the app's location differs, and it is read from the website URL (`spa_base`). Tender links are `https://<host>/#/FrontEndTenderDetailsExternal?tnid=<id>`.
+- Adding a website whose URL contains `/#/` or `/nggepnic` now picks `nggepnic` automatically. `portal_type = "nic"` remains for any portal still on the old pages.
+- **Captcha load:** the new sites need one captcha per organisation listing (plus one per document or status lookup). The old NIC organisation pages needed none. Scheduled fetches therefore rely on the CAPTCHA AI, and every captcha the AI can't solve is pushed to the captcha admins (§16).

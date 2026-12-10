@@ -251,7 +251,7 @@ class NprocureScrapeTests(unittest.TestCase):
     def test_seed_and_portal_type_defaults(self):
         rows = dict(self._rows("SELECT name, portal_type FROM websites"))
         self.assertEqual(rows["nProcure Gujarat"], "nprocure")
-        self.assertEqual(rows["MahaTenders"], "nic")
+        self.assertEqual(rows["MahaTenders"], "nggepnic")  # moved to the new NIC app (2026-12)
         self.assertEqual(core.ScraperBackend.get_websites()[self.website_id]["portal_type"], "nprocure")
         conn = core.sqlite3.connect(core.DB_FILE)
         conn.execute("DELETE FROM websites WHERE id=?", (self.website_id,))
@@ -419,6 +419,11 @@ class NicDispatchUnchangedTests(unittest.TestCase):
         self._temp_dir = tempfile.TemporaryDirectory(prefix="bidmanager-nic-", ignore_cleanup_errors=True)
         core.DB_FILE = os.path.join(self._temp_dir.name, "nic.db")
         core.init_db()
+        # The seeded MahaTenders moved to the new NIC app; these tests need a classic NIC site.
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("UPDATE websites SET portal_type='nic' WHERE name='MahaTenders'")
+        conn.commit()
+        conn.close()
 
     def tearDown(self):
         core.DB_FILE = self._old_db_file
@@ -486,7 +491,9 @@ class EnqueueGuardTests(unittest.TestCase):
                     sites = {w['name']: w for w in api.list_websites()}
                     npr = sites['nProcure Gujarat']
                     assert npr['portal_type'] == 'nprocure', npr
-                    assert sites['MahaTenders']['portal_type'] == 'nic'
+                    assert sites['MahaTenders']['portal_type'] == 'nggepnic'
+                    spa = api.create_website(api.WebsiteCreate(name='New NIC', url='https://y.gov.in/#/TendersByOrganisation'))
+                    assert spa['portal_type'] == 'nggepnic', spa
                     try:
                         api._enqueue_job('check_status', {'website_id': npr['id']})
                         raise SystemExit('expected 409')
