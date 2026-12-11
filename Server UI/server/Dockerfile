@@ -29,9 +29,16 @@ RUN apt-get update \
         libreoffice-writer-nogui libreoffice-calc-nogui fonts-liberation fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
+# On-server captcha OCR (captcha_ocr.py): ddddocr's ONNX model needs OpenCV, whose wheel
+# links libGL / glib even when no window is opened.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -c "from webdriver_manager.firefox import GeckoDriverManager; GeckoDriverManager(version='v0.37.1').install()"
+    && python -c "from webdriver_manager.firefox import GeckoDriverManager; GeckoDriverManager(version='v0.37.1').install()" \
+    && python -c "import ddddocr; ddddocr.DdddOcr(show_ad=False)"
 
 COPY . ./
 

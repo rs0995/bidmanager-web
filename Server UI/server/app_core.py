@@ -2285,7 +2285,39 @@ class ScraperBackend:
         return ScraperBackend._extract_captcha_text(text)
 
     @staticmethod
-    def solve_captcha_with_ai(image_data):
+    def local_ocr_attempts():
+        """How many of a solve's first automatic tries use the on-server OCR (captcha_ocr.py):
+        setting captcha_ocr_attempts (default 3) when captcha_ocr_enabled is on, else 0."""
+        if not setting_bool("captcha_ocr_enabled", True):
+            return 0
+        try:
+            import captcha_ocr
+        except Exception:
+            return 0
+        if not captcha_ocr.available():
+            return 0
+        return setting_int("captcha_ocr_attempts", 3, minimum=0, maximum=10)
+
+    @staticmethod
+    def auto_captcha_attempts(ai_attempts):
+        """Automatic tries before a person is asked: local OCR tries, then ``ai_attempts`` with
+        the configured AI provider (none when the provider is 'manual')."""
+        provider = ScraperBackend.get_captcha_ai_config()["provider"]
+        return ScraperBackend.local_ocr_attempts() + (0 if provider == "manual" else int(ai_attempts))
+
+    @staticmethod
+    def solve_captcha_with_ai(image_data, attempt=None):
+        """``attempt`` (1-based, optional): within the first local_ocr_attempts() tries the
+        on-server OCR answers; later tries (or when OCR reads nothing) use the AI provider.
+        Callers that pass no ``attempt`` (the old NIC Selenium flow) go straight to the provider."""
+        if attempt is not None and int(attempt) <= ScraperBackend.local_ocr_attempts():
+            import captcha_ocr
+            text = captcha_ocr.read(image_data)
+            if text:
+                log_to_gui(f"CAPTCHA read by on-server OCR (try {int(attempt)}).")
+                return text
+            log_to_gui("On-server OCR could not read this CAPTCHA.")
+            return None
         if not ensure_scraper_dependencies():
             return None
         config = ScraperBackend.get_captcha_ai_config()

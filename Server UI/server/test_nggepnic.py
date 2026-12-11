@@ -94,6 +94,12 @@ class NggepnicTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+        # Fixed automatic budget: no on-server OCR tries, 3 AI tries (independent of whether
+        # ddddocr is installed or which provider the test DB names).
+        for name, value in (("local_ocr_attempts", 0), ("auto_captcha_attempts", 3)):
+            p = mock.patch.object(core.ScraperBackend, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
         # By default the AI solves the captcha correctly on the first try.
         self.ai = mock.patch.object(core.ScraperBackend, "solve_captcha_with_ai", return_value=self.portal.correct)
         self.ai.start()

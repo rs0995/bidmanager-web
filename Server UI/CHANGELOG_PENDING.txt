@@ -22,3 +22,6 @@
 ----
 2026-12-11 10:45
 - New NIC sites: logs and captcha prompts now name the right site (they all said Eprocure). A first tender fetch on MahaTenders/ETenders/Rajasthan now loads the organisation list itself instead of failing.
+----
+2026-12-11 16:15
+- Captchas are now read on the server itself by OCR first (free, instant), then Gemini, then your phone - far fewer captcha pushes. Settings: captcha_ocr_enabled, captcha_ocr_attempts.

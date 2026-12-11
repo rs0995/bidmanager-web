@@ -568,3 +568,13 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - The API is identical on every host (`https://<host>/nggepnic_home_service`). Only the app's location differs, and it is read from the website URL (`spa_base`). Tender links are `https://<host>/#/FrontEndTenderDetailsExternal?tnid=<id>`.
 - Adding a website whose URL contains `/#/` or `/nggepnic` now picks `nggepnic` automatically. `portal_type = "nic"` remains for any portal still on the old pages.
 - **Captcha load:** the new sites need one captcha per organisation listing (plus one per document or status lookup). The old NIC organisation pages needed none. Scheduled fetches therefore rely on the CAPTCHA AI, and every captcha the AI can't solve is pushed to the captcha admins (§16).
+
+## 18. On-server captcha OCR (READY 2026-12-11)
+- New `captcha_ocr.py` reads the new NIC sites' 6-character captchas on the server with **ddddocr**, an offline ONNX model: no API key, no quota, about 20 ms each. The image (transparent background, black letters, coloured noise) is flattened to black on white with a margin before reading.
+- The new-site solver (`scrapers/nggepnic.py`) tries **OCR first**, then the configured AI provider, then a person (with the §16 push).
+  - The first `captcha_ocr_attempts` tries (default 3) use OCR, with a fresh image each time. Then come 3 AI tries if a provider other than `manual` is set.
+  - `captcha_ocr_enabled` (default `true`) switches OCR off.
+  - Logs say `CAPTCHA read by on-server OCR (try N)` and `<site> captcha solved (OCR)`.
+- On two real portal captchas it read every character, but in one it missed the capitals. Whether the portals check case is unknown. A wrong guess is simply rejected and retried with a new image. Check the job logs for the real hit rate.
+- The old NIC Selenium flow is unchanged and does not use OCR.
+- Docker image: `libgl1` and `libglib2.0-0` (needed by OpenCV) plus `ddddocr==1.6.1`. The model is loaded once at build time as a check, and on first use at run time.

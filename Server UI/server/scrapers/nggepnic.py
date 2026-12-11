@@ -336,11 +336,13 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
     manual_wait = core.setting_int("captcha_manual_wait_s", 180, minimum=10, maximum=900)
     ai_retry_delay = core.setting_int("captcha_ai_retry_delay_s", 5, minimum=0, maximum=60)
 
+    auto_attempts = core.ScraperBackend.auto_captcha_attempts(_AI_ATTEMPTS)
+    ocr_attempts = core.ScraperBackend.local_ocr_attempts()
     ai_used = 0
     manual_used = 0
     while True:
         core.check_job_cancelled()
-        if ai_used >= _AI_ATTEMPTS and not manual_fallback:
+        if ai_used >= auto_attempts and not manual_fallback:
             core.log_to_gui(f"{client.label} captcha: AI attempts exhausted and manual fallback is off.")
             return None
         image = client.captcha_image()
@@ -348,15 +350,15 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
             core.log_to_gui(f"Could not load the {client.label} captcha image.")
             return None
 
-        if ai_used < _AI_ATTEMPTS:
+        if ai_used < auto_attempts:
             ai_used += 1
-            answer = core.ScraperBackend.solve_captcha_with_ai(image)
+            answer = core.ScraperBackend.solve_captcha_with_ai(image, attempt=ai_used)
+            source = "OCR" if ai_used <= ocr_attempts else "AI"
             if not answer:
-                core.log_to_gui(f"{client.label} captcha auto-solve failed ({ai_used}/{_AI_ATTEMPTS}).")
-                if ai_used < _AI_ATTEMPTS and ai_retry_delay:
+                core.log_to_gui(f"{client.label} captcha auto-solve failed ({ai_used}/{auto_attempts}).")
+                if source == "AI" and ai_used < auto_attempts and ai_retry_delay:
                     time.sleep(ai_retry_delay)  # let the AI quota recover before the next try
                 continue
-            source = "AI"
         else:
             if not manual_fallback:
                 core.log_to_gui(f"{client.label} captcha: AI attempts exhausted and manual fallback is off.")

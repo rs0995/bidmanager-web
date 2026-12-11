@@ -2,3 +2,10 @@
 2026-12-11 10:45  nggepnic: site name in logs/captcha prompts; auto-fetch organisations when portal ids are missing
   server/scrapers/nggepnic.py: Client(label=site name) replaces the hard-coded 'Eprocure' in every log line and captcha context; fetch_tenders reads the organisation list first (one captcha) when selected orgs have no portal id; still-missing orgs are named as renamed/unlisted.
   Tests: test_nggepnic.py OtherNicSiteTests.
+----
+2026-12-11 16:15  on-server captcha OCR (ddddocr)
+  server/captcha_ocr.py (new): flatten transparent captcha to black-on-white + margin, ddddocr read, plausibility filter.
+  server/app_core.py: ScraperBackend.local_ocr_attempts() / auto_captcha_attempts(); solve_captcha_with_ai(image, attempt=None) uses OCR for the first captcha_ocr_attempts tries.
+  server/scrapers/nggepnic.py: solver budget = OCR tries + AI tries (no AI tries / no waits when provider is manual).
+  server/Dockerfile: libgl1 libglib2.0-0; ddddocr model load check. server/requirements.txt: ddddocr==1.6.1.
+  Tests: test_captcha_ocr.py (+ test_fixtures/captcha), test_nggepnic.py fixed attempt budget. API_CHANGES.md s18.

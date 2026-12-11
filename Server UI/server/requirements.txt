@@ -25,3 +25,4 @@ python-docx>=1.1.0
 openpyxl>=3.1.0
 xlrd>=2.0.1
 striprtf>=0.0.26
+ddddocr==1.6.1
