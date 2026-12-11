@@ -19,3 +19,6 @@
 ----
 2026-12-10 18:56
 - MahaTenders, ETenders and Rajasthan moved to NIC's new website (like Eprocure); they had stopped picking up new tenders. They now use the new-site scraper: tenders, downloads, status and results work again (one captcha per organisation, auto-solved or pushed to your phone).
+----
+2026-12-11 10:45
+- New NIC sites: logs and captcha prompts now name the right site (they all said Eprocure). A first tender fetch on MahaTenders/ETenders/Rajasthan now loads the organisation list itself instead of failing.

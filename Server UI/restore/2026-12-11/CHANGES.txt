@@ -1,0 +1,4 @@
+----
+2026-12-11 10:45  nggepnic: site name in logs/captcha prompts; auto-fetch organisations when portal ids are missing
+  server/scrapers/nggepnic.py: Client(label=site name) replaces the hard-coded 'Eprocure' in every log line and captcha context; fetch_tenders reads the organisation list first (one captcha) when selected orgs have no portal id; still-missing orgs are named as renamed/unlisted.
+  Tests: test_nggepnic.py OtherNicSiteTests.

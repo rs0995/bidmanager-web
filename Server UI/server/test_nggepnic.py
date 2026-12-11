@@ -456,6 +456,41 @@ def doc(code, name, **extra):
     return d
 
 
+class OtherNicSiteTests(unittest.TestCase):
+    """MahaTenders on the new app: no organisation fetch has run yet."""
+
+    tearDown = NggepnicTests.tearDown
+    _rows = NggepnicTests._rows
+
+    def setUp(self):
+        NggepnicTests.setUp(self)
+        self.maha = self._rows("SELECT id FROM websites WHERE name='MahaTenders'")[0][0]
+        self.portal = TenderPortal(make_orgs(20), {"tok003": [make_tender("MCGM", i) for i in range(1, 4)]})
+        nggepnic.Client.request.side_effect = self.portal
+        conn = core.sqlite3.connect(core.DB_FILE)
+        conn.execute("INSERT INTO organizations (website_id, name, tender_count, is_selected) VALUES (?,?,?,1)",
+                     (self.maha, "Org 003", 3))
+        conn.execute("INSERT INTO organizations (website_id, name, tender_count, is_selected) VALUES (?,?,?,1)",
+                     (self.maha, "Renamed Org", 4))
+        conn.commit(); conn.close()
+
+    def test_missing_portal_ids_fetch_the_organisation_list_first(self):
+        contexts = []
+        real = core.request_manual_captcha
+        with mock.patch.object(core.ScraperBackend, "solve_captcha_with_ai", return_value=None), \
+                mock.patch.object(core, "request_manual_captcha",
+                                  side_effect=lambda img, context="", timeout=0: contexts.append(context) or "GOOD12"):
+            self.assertTrue(core.ScraperBackend.fetch_tenders_logic(self.maha))
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM tenders WHERE website_id=?", (self.maha,))[0][0], 3)
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM nggepnic_orgs WHERE website_id=?", (self.maha,))[0][0], 20)
+        # Prompts name the right site, never Eprocure.
+        self.assertEqual(contexts, ["MahaTenders organisations", "MahaTenders tenders (Org 003)"])
+        link = self._rows("SELECT tender_url FROM tenders WHERE website_id=? LIMIT 1", (self.maha,))[0][0]
+        self.assertTrue(link.startswith("https://mahatenders.gov.in/#/FrontEndTenderDetailsExternal?tnid="), link)
+        # Eprocure's organisations are untouched.
+        self.assertEqual(self._rows("SELECT COUNT(*) FROM nggepnic_orgs WHERE website_id=?", (self.website_id,))[0][0], 0)
+
+
 class DownloadPortal(TenderPortal):
     """TenderPortal plus the document unlock (captcha) + GET pair and corrigendum details."""
 

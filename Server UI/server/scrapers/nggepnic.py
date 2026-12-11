@@ -110,8 +110,9 @@ def spa_base(url, host=None):
 class Client:
     """One polite JSON session for a job, with the headers the SPA sends."""
 
-    def __init__(self, base_host: str, spa: str = None):
+    def __init__(self, base_host: str, spa: str = None, label: str = None):
         self.host = (base_host or DEFAULT_HOST).strip().rstrip("/")
+        self.label = label or self.host  # the website's name, for logs and captcha prompts
         self.origin = f"https://{self.host}"
         self.spa = spa or spa_base("", self.host)
         self.api_base = f"{self.origin}/{API_WARNAME}"
@@ -340,50 +341,50 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
     while True:
         core.check_job_cancelled()
         if ai_used >= _AI_ATTEMPTS and not manual_fallback:
-            core.log_to_gui("Eprocure captcha: AI attempts exhausted and manual fallback is off.")
+            core.log_to_gui(f"{client.label} captcha: AI attempts exhausted and manual fallback is off.")
             return None
         image = client.captcha_image()
         if not image:
-            core.log_to_gui("Could not load the Eprocure captcha image.")
+            core.log_to_gui(f"Could not load the {client.label} captcha image.")
             return None
 
         if ai_used < _AI_ATTEMPTS:
             ai_used += 1
             answer = core.ScraperBackend.solve_captcha_with_ai(image)
             if not answer:
-                core.log_to_gui(f"Eprocure captcha auto-solve failed ({ai_used}/{_AI_ATTEMPTS}).")
+                core.log_to_gui(f"{client.label} captcha auto-solve failed ({ai_used}/{_AI_ATTEMPTS}).")
                 if ai_used < _AI_ATTEMPTS and ai_retry_delay:
                     time.sleep(ai_retry_delay)  # let the AI quota recover before the next try
                 continue
             source = "AI"
         else:
             if not manual_fallback:
-                core.log_to_gui("Eprocure captcha: AI attempts exhausted and manual fallback is off.")
+                core.log_to_gui(f"{client.label} captcha: AI attempts exhausted and manual fallback is off.")
                 return None
             manual_used += 1
             if manual_used > manual_attempts:
-                core.log_to_gui("Eprocure captcha: manual attempts exhausted.")
+                core.log_to_gui(f"{client.label} captcha: manual attempts exhausted.")
                 return None
             core.log_to_gui(
-                f"Requesting manual Eprocure captcha ({manual_used}/{manual_attempts})…"
+                f"Requesting manual {client.label} captcha ({manual_used}/{manual_attempts})…"
             )
             answer = core.request_manual_captcha(image, context=context, timeout=manual_wait)
             if answer is None:
-                core.log_to_gui("Eprocure manual captcha timed out.")
+                core.log_to_gui(f"{client.label} manual captcha timed out.")
                 return None
             if not answer:
-                core.log_to_gui("Eprocure manual captcha cancelled.")
+                core.log_to_gui(f"{client.label} manual captcha cancelled.")
                 return None
             source = "manual"
 
         status, data = call(answer)
         if accepted(status, data):
-            core.log_to_gui(f"Eprocure captcha solved ({source}).")
+            core.log_to_gui(f"{client.label} captcha solved ({source}).")
             return data
         if _is_invalid_captcha(data):
-            core.log_to_gui(f"Eprocure captcha ({source}) was rejected; retrying.")
+            core.log_to_gui(f"{client.label} captcha ({source}) was rejected; retrying.")
             continue
-        core.log_to_gui(f"Eprocure {what} request failed: {data or status}")
+        core.log_to_gui(f"{client.label} {what} request failed: {data or status}")
         return None
 
 
@@ -408,10 +409,10 @@ def fetch_organisations(website_id):
     if not site:
         core.log_to_gui(f"Website {website_id} not found.")
         return False
-    context = f"Eprocure organisations ({site['name']})" if site.get("name") else "Eprocure organisations"
-    core.log_to_gui("Fetching organisations from the new Eprocure site…")
+    context = f"{site['name']} organisations"
+    core.log_to_gui(f"Fetching organisations from the new NIC site ({site['name']})…")
     try:
-        client = Client(site["host"], site["spa"])
+        client = Client(site["host"], site["spa"], site["name"])
         client.open_session()
 
         first = _solved_first_page(client, site, context)
@@ -419,13 +420,13 @@ def fetch_organisations(website_id):
             return False
         total = int(first.get("tendersCount") or 0)
         rows = _rows_of(first)
-        core.log_to_gui(f"Eprocure: {total} organisations; reading at {PAGE_SIZE} per page…")
+        core.log_to_gui(f"{site['name']}: {total} organisations; reading at {PAGE_SIZE} per page…")
 
         offset = len(rows)
         while offset < total:
             status, data = client.org_list(limit=PAGE_SIZE, offset=offset, count=False)
             if _needs_captcha_again(status, data):
-                core.log_to_gui("Eprocure asked for the captcha again; solving…")
+                core.log_to_gui(f"{site['name']} asked for the captcha again; solving…")
                 again = _solved_first_page(client, site, context)
                 if again is None:
                     break
@@ -433,11 +434,11 @@ def fetch_organisations(website_id):
                 status, data = client.org_list(limit=PAGE_SIZE, offset=offset, count=False)
             page = _rows_of(data) if status == 200 else []
             if not page:
-                core.log_to_gui(f"Eprocure: no rows at offset {offset} (status {status}); stopping.")
+                core.log_to_gui(f"{site['name']}: no rows at offset {offset} (status {status}); stopping.")
                 break
             rows += page
             offset += len(page)
-            core.log_to_gui(f"Eprocure: {len(rows)}/{total} organisations…")
+            core.log_to_gui(f"{site['name']}: {len(rows)}/{total} organisations…")
 
         complete = len(rows) >= total and total > 0
         _save(site, rows, complete)
@@ -446,7 +447,7 @@ def fetch_organisations(website_id):
     except core.JobCancelledError:
         raise
     except Exception as exc:
-        core.log_to_gui(f"Error fetching Eprocure organisations: {exc}")
+        core.log_to_gui(f"Error fetching {site['name']} organisations: {exc}")
         return False
 
 
@@ -679,6 +680,12 @@ def _build_tuple(site, org_name, row, details, existing):
     )
 
 
+def _org_tokens(conn, website_id):
+    return dict(conn.execute(
+        "SELECT org_name, actual_org_id FROM nggepnic_orgs WHERE website_id=?", (website_id,)
+    ).fetchall())
+
+
 def _selected_orgs(conn, website_id, org_ids):
     ids = []
     for value in org_ids or []:
@@ -724,7 +731,7 @@ def _list_org_tenders(client, org_token, context):
     while True:
         status, data = client.tender_list(org_token, limit=PAGE_SIZE, offset=offset)
         if _needs_captcha_again(status, data):
-            core.log_to_gui("  Eprocure asked for the captcha again; solving…")
+            core.log_to_gui(f"  {client.label} asked for the captcha again; solving…")
             data = _solve_with_captcha(
                 client,
                 context,
@@ -736,7 +743,7 @@ def _list_org_tenders(client, org_token, context):
                 return rows, False
             status = 200
         if status != 200 or not isinstance(data, list):
-            core.log_to_gui(f"  Eprocure: tender list stopped at offset {offset} (status {status}).")
+            core.log_to_gui(f"  {client.label}: tender list stopped at offset {offset} (status {status}).")
             return rows, False
         rows += data
         offset += len(data)
@@ -846,9 +853,17 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
         if not selected:
             core.log_to_gui("No organizations selected. Please select organizations first.")
             return None
-        tokens = dict(conn.execute(
-            "SELECT org_name, actual_org_id FROM nggepnic_orgs WHERE website_id=?", (site["id"],)
-        ).fetchall())
+        tokens = _org_tokens(conn, site["id"])
+        missing = [name for _id, name, _c in selected if not tokens.get(name)]
+        if missing:
+            # First run after a site moved to this app (or a new organisation): the portal ids come
+            # from the organisation list, so read it once (one captcha) instead of failing.
+            core.log_to_gui(f"{site['name']}: no portal id yet for {len(missing)} organisation(s); "
+                            "fetching the organisation list first…")
+            conn.commit()
+            if fetch_organisations(site["id"]):
+                tokens = _org_tokens(conn, site["id"])
+                selected = _selected_orgs(conn, site["id"], org_ids) or selected
         state = {
             str(r[0]): (str(r[1] or ""), r[2])
             for r in conn.execute(
@@ -860,7 +875,7 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
         budget = [core.setting_int("nggepnic_detail_max_per_run", 400, minimum=1, maximum=100000)]
         session_expired = [False]
 
-        client = Client(site["host"], site["spa"])
+        client = Client(site["host"], site["spa"], site["name"])
         client.open_session()
 
         db_errors = 0
@@ -869,7 +884,8 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
         for position, (org_id, org_name, tender_count) in enumerate(selected):
             token = str(tokens.get(org_name) or "")
             if not token:
-                core.log_to_gui(f"No Eprocure id stored for {org_name}; refresh organizations first.")
+                core.log_to_gui(f"{org_name} is not on {site['name']}'s organisation list (renamed or no "
+                                "longer listed); reselect it after Fetch Organisations.")
                 failed_orgs.append(org_name)
                 continue
             core.log_to_gui(f"Scraping tenders for: {org_name}")
@@ -879,13 +895,13 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
             else:
                 try:
                     raw_rows, complete = _list_org_tenders(
-                        client, token, f"Eprocure tenders ({org_name})"
+                        client, token, f"{site['name']} tenders ({org_name})"
                     )
                 except _CaptchaUnavailable:
                     remaining = [name for _id, name, _c in selected[position:]]
                     failed_orgs.extend(remaining)
                     core.log_to_gui(
-                        "Eprocure captcha could not be solved; stopping here. Not scraped: "
+                        f"{site['name']} captcha could not be solved; stopping here. Not scraped: "
                         + ", ".join(remaining)
                     )
                     break
@@ -920,7 +936,7 @@ def fetch_tenders(website_id, org_ids=None, force_detail_ids=None):
                     return None
                 if expired:
                     session_expired[0] = True
-                    core.log_to_gui("  Eprocure session expired; remaining details fill in next run.")
+                    core.log_to_gui(f"  {site['name']} session expired; remaining details fill in next run.")
                 return details
 
             counts, errors = _save_rows(conn, site, org_name, rows, detail_for)
@@ -1007,9 +1023,9 @@ def refresh_details(website_id, target_db_ids):
             sql += " AND COALESCE(t.is_archived,0)=0"
         targets = conn.execute(sql, params).fetchall()
         if not targets:
-            core.log_to_gui("No Eprocure tenders to refresh (fetch tenders first so their portal ids are known).")
+            core.log_to_gui(f"No {site['name']} tenders to refresh (fetch tenders first so their portal ids are known).")
             return None
-        client = Client(site["host"], site["spa"])
+        client = Client(site["host"], site["spa"], site["name"])
         client.open_session()
         by_org = {}
         for record in targets:
@@ -1030,13 +1046,13 @@ def refresh_details(website_id, target_db_ids):
             def detail_for(row):
                 details, expired = _read_details(client, row["work_item_id"])
                 if expired:
-                    core.log_to_gui(f"  Eprocure session expired reading {row['tender_id']}.")
+                    core.log_to_gui(f"  {site['name']} session expired reading {row['tender_id']}.")
                 return details
 
             counts, errors = _save_rows(conn, site, org_name, rows, detail_for, refresh_only=True)
             db_errors += errors
             refreshed += counts["details"]
-        core.log_to_gui(f"Refreshed details for {refreshed}/{len(targets)} Eprocure tender(s).")
+        core.log_to_gui(f"Refreshed details for {refreshed}/{len(targets)} {site['name']} tender(s).")
         return db_errors == 0
     finally:
         conn.close()
@@ -1160,7 +1176,7 @@ def _fetch_document(client, tender_id, save_dir, *, download_id, doc_code, file_
     if core.ScraperBackend.should_skip_file(tender_id, os.path.basename(file_path), file_path,
                                             source_url=url, file_type=file_type):
         return True, False
-    context = f"Eprocure download {tender_id}: {os.path.basename(file_path)}"
+    context = f"{client.label} download {tender_id}: {os.path.basename(file_path)}"
     if not _unlock(client, context, download_id=download_id, doc_code=doc_code, file_name=file_name, zipped=zipped):
         core.log_to_gui(f"    Could not unlock {os.path.basename(file_path)} (captcha or portal refusal).")
         return False, False
@@ -1254,7 +1270,7 @@ def _download_one(client, site, db_id, tender_id, existing_folder, work_item_id)
         try:
             conn.execute(
                 "UPDATE tenders SET download_status='partial', last_update_checked_at=?, "
-                "last_download_error='Eprocure captcha not solved' WHERE id=?",
+                "last_download_error='Portal captcha not solved' WHERE id=?",
                 (time.time(), int(db_id)),
             )
             conn.commit()
@@ -1315,7 +1331,7 @@ def download_tenders(website_id, target_db_ids=None, forced_mode=None, include_a
         core.log_to_gui("No tenders marked for download.")
         return False
     core.log_to_gui(f"Starting download for {len(targets)} tenders...")
-    client = Client(site["host"], site["spa"])
+    client = Client(site["host"], site["spa"], site["name"])
     client.open_session()
     failed = 0
     for index, (db_id, tender_id, folder_path, work_item_id) in enumerate(targets):
@@ -1324,7 +1340,7 @@ def download_tenders(website_id, target_db_ids=None, forced_mode=None, include_a
                 failed += 1
         except _CaptchaUnavailable:
             left = len(targets) - index
-            core.log_to_gui(f"Eprocure captcha could not be solved; stopping. {left} tender(s) left for the next run.")
+            core.log_to_gui(f"{site['name']} captcha could not be solved; stopping. {left} tender(s) left for the next run.")
             failed += left
             break
     core.log_to_gui(f"Download process finished ({len(targets) - failed}/{len(targets)} complete).")
@@ -1527,7 +1543,7 @@ def _status_targets(website_id, where_extra):
 
 def _run_status_batch(site, targets, *, results, context_prefix):
     ensure_tables()
-    client = Client(site["host"], site["spa"])
+    client = Client(site["host"], site["spa"], site["name"])
     client.open_session()
     updated = 0
     for index, (db_id, tender_id, folder_path) in enumerate(targets):
@@ -1541,7 +1557,7 @@ def _run_status_batch(site, targets, *, results, context_prefix):
         except core.JobCancelledError:
             raise
         except _CaptchaUnavailable:
-            core.log_to_gui(f"Eprocure captcha could not be solved; stopping. "
+            core.log_to_gui(f"{site['name']} captcha could not be solved; stopping. "
                             f"{len(targets) - index} tender(s) left for the next run.")
             break
         except Exception as exc:
@@ -1618,7 +1634,7 @@ def fetch_status_single(tender_db_id, client_source=False):
     _nprocure().storage_runtime.require_durable_cloud_storage()
     core.ScraperBackend.ensure_download_tables()
     ensure_tables()
-    client = Client(site["host"], site["spa"])
+    client = Client(site["host"], site["spa"], site["name"])
     client.open_session()
     core.log_to_gui(f"Checking status: {tender_id}")
     try:
@@ -1638,7 +1654,7 @@ def fetch_status_single(tender_db_id, client_source=False):
 
 
 def portal_search(website_id, tender_id, client_source=False):
-    """Search a tender ID on Eprocure's Tender Status page and save what it finds, exactly like the
+    """Search a tender ID on the portal's Tender Status page and save what it finds, exactly like the
     NIC portal search (``_apply_portal_search_result``); result documents when the stage has them."""
     site = _website(website_id)
     if not site:
@@ -1646,7 +1662,7 @@ def portal_search(website_id, tender_id, client_source=False):
     _nprocure().storage_runtime.require_durable_cloud_storage()
     core.ScraperBackend.ensure_download_tables()
     ensure_tables()
-    client = Client(site["host"], site["spa"])
+    client = Client(site["host"], site["spa"], site["name"])
     client.open_session()
     core.log_to_gui(f"Portal search: {tender_id}")
     try:
