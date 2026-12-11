@@ -59,8 +59,9 @@ class RealCaptchaTests(unittest.TestCase):
     """Two real portal captchas (answers typed by the operator)."""
 
     def test_reads_portal_captchas(self):
-        """Seven real portal captchas, answers typed by the operator (file name = answer).
-        Baseline 2026-12-11: 1 exact, 5 of 7 ignoring capitals; never a non-alphanumeric answer."""
+        """Real portal captchas, answers confirmed by the operator (file name = answer).
+        Baseline 2026-12-11 on 26: 4 exact, 16 ignoring capitals; never a non-alphanumeric answer.
+        Raise the floors when the reader improves; never lower them to make a change pass."""
         exact = ignoring_case = 0
         for path in sorted(FIXTURES.glob("nic_*.png")):
             truth = path.stem[4:]
@@ -69,8 +70,8 @@ class RealCaptchaTests(unittest.TestCase):
             self.assertRegex(text, r"^[A-Za-z0-9]+$", path.name)
             exact += text == truth
             ignoring_case += text.lower() == truth.lower()
-        self.assertGreaterEqual(exact, 1)
-        self.assertGreaterEqual(ignoring_case, 5)
+        self.assertGreaterEqual(exact, 4)
+        self.assertGreaterEqual(ignoring_case, 16)
         self.assertEqual(captcha_ocr.read((FIXTURES / "nic_62bXz2.png").read_bytes()), "62bXz2")
         # A symbol and a non-Latin character used to win positions here; now letters do.
         self.assertEqual(captcha_ocr.read((FIXTURES / "nic_YTAXEP.png").read_bytes()).lower(), "ytaxep")
