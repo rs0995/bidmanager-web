@@ -2310,18 +2310,60 @@ class ScraperBackend:
         return setting_int("captcha_ocr_attempts", 3, minimum=0, maximum=10)
 
     @staticmethod
-    def auto_captcha_attempts(ai_attempts):
-        """Automatic tries before a person is asked: local OCR tries, then ``ai_attempts`` with
-        the configured AI provider (none when the provider is 'manual')."""
-        provider = ScraperBackend.get_captcha_ai_config()["provider"]
-        return ScraperBackend.local_ocr_attempts() + (0 if provider == "manual" else int(ai_attempts))
+    def local_llm_attempts():
+        """Tries with the local vision LLM (captcha_llm.py, Ollama on the operator's Mac) before
+        the on-server OCR: setting captcha_llm_attempts (default 3) when captcha_llm_endpoint is
+        set and the endpoint wasn't found unreachable in the last few minutes, else 0."""
+        if not str(ScraperBackend.get_setting("captcha_llm_endpoint", "") or "").strip():
+            return 0
+        import captcha_llm
+        if not captcha_llm.available_now():
+            return 0
+        return setting_int("captcha_llm_attempts", 3, minimum=0, maximum=10)
 
     @staticmethod
-    def solve_captcha_with_ai(image_data, attempt=None):
-        """``attempt`` (1-based, optional): within the first local_ocr_attempts() tries the
-        on-server OCR answers; later tries (or when OCR reads nothing) use the AI provider.
-        Callers that pass no ``attempt`` (the old NIC Selenium flow) go straight to the provider."""
-        if attempt is not None and int(attempt) <= ScraperBackend.local_ocr_attempts():
+    def captcha_attempt_source(attempt, llm_attempts=None, ocr_attempts=None):
+        """Which solver answers automatic try ``attempt`` (1-based): 'LLM', 'OCR' or 'AI'."""
+        llm = ScraperBackend.local_llm_attempts() if llm_attempts is None else int(llm_attempts)
+        ocr = ScraperBackend.local_ocr_attempts() if ocr_attempts is None else int(ocr_attempts)
+        if int(attempt) <= llm:
+            return "LLM"
+        if int(attempt) <= llm + ocr:
+            return "OCR"
+        return "AI"
+
+    @staticmethod
+    def auto_captcha_attempts(ai_attempts):
+        """Automatic tries before a person is asked: local LLM tries, on-server OCR tries, then
+        ``ai_attempts`` with the configured AI provider (none when the provider is 'manual')."""
+        provider = ScraperBackend.get_captcha_ai_config()["provider"]
+        return (ScraperBackend.local_llm_attempts() + ScraperBackend.local_ocr_attempts()
+                + (0 if provider == "manual" else int(ai_attempts)))
+
+    @staticmethod
+    def solve_captcha_with_ai(image_data, attempt=None, llm_attempts=None, ocr_attempts=None):
+        """``attempt`` (1-based, optional): the first local_llm_attempts() tries go to the local
+        vision LLM, the next local_ocr_attempts() to the on-server OCR, later ones (or when those
+        read nothing) to the AI provider. ``llm_attempts`` / ``ocr_attempts`` pin the split for
+        one solve (the caller computed them once). Callers that pass no ``attempt`` (the old NIC
+        Selenium flow) go straight to the provider."""
+        source = (ScraperBackend.captcha_attempt_source(attempt, llm_attempts, ocr_attempts)
+                  if attempt is not None else "AI")
+        if source == "LLM":
+            import captcha_llm
+            text, note = captcha_llm.read(
+                image_data,
+                ScraperBackend.get_setting("captcha_llm_endpoint", ""),
+                ScraperBackend.get_setting("captcha_llm_model", captcha_llm.DEFAULT_MODEL) or captcha_llm.DEFAULT_MODEL,
+                timeout_s=setting_int("captcha_llm_timeout_s", 30, minimum=5, maximum=300),
+                expected_length=setting_int("captcha_answer_length", 6, minimum=0, maximum=12),
+            )
+            if text:
+                log_to_gui(f"CAPTCHA read by the local LLM (try {int(attempt)}).")
+                return text
+            log_to_gui(f"Local LLM could not read this CAPTCHA: {note}.")
+            return None
+        if source == "OCR":
             import captcha_ocr
             text = captcha_ocr.read(image_data, case_fix=setting_bool("captcha_ocr_case_fix", False))
             if text:

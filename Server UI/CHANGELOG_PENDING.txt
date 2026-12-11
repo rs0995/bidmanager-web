@@ -37,3 +37,6 @@
 ----
 2026-12-11 17:54
 - Captcha OCR can correct capitals from letter height (setting captcha_ocr_case_fix, off until confirmed on fresh captchas).
+----
+2026-12-11 19:14
+- Captchas can now be read first by a local AI model (Gemma 4 on the office Mac): about half are read right on the first try. Then the on-server OCR, then your phone. Setting: captcha_llm_endpoint.

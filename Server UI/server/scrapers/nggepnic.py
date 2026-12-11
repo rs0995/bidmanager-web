@@ -345,6 +345,7 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
     ai_retry_delay = core.setting_int("captcha_ai_retry_delay_s", 5, minimum=0, maximum=60)
 
     auto_attempts = core.ScraperBackend.auto_captcha_attempts(_AI_ATTEMPTS)
+    llm_attempts = core.ScraperBackend.local_llm_attempts()
     ocr_attempts = core.ScraperBackend.local_ocr_attempts()
     ai_used = 0
     manual_used = 0
@@ -360,8 +361,9 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
 
         if ai_used < auto_attempts:
             ai_used += 1
-            answer = core.ScraperBackend.solve_captcha_with_ai(image, attempt=ai_used)
-            source = "OCR" if ai_used <= ocr_attempts else "AI"
+            answer = core.ScraperBackend.solve_captcha_with_ai(
+                image, attempt=ai_used, llm_attempts=llm_attempts, ocr_attempts=ocr_attempts)
+            source = core.ScraperBackend.captcha_attempt_source(ai_used, llm_attempts, ocr_attempts)
             if not answer:
                 core.log_to_gui(f"{client.label} captcha auto-solve failed ({ai_used}/{auto_attempts}).")
                 if source == "AI" and ai_used < auto_attempts and ai_retry_delay:

@@ -592,3 +592,21 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
   - `POST /admin/push/unregister` `{token}`.
 - APNs: new app `"bmserver"`, topic `APNS_TOPIC_BMSERVER` (default `com.raku.s0995.bidmanager-server`). Push: `thread_id="captcha"`, `captchaId`, a body naming the context, and a per-device badge. Dead tokens are dropped.
 - **BM Server app to-do:** register for push after connecting (send the token to `/admin/push/register`), unregister on disconnect, and open the Captchas screen when a `thread="captcha"` push is tapped. The Push Notifications capability must be enabled for `com.raku.s0995.bidmanager-server`.
+
+## 20. Local vision-LLM captcha step: Gemma 4 on the operator's Mac (READY 2026-12-11)
+- New `captcha_llm.py`. The new-site solver now tries the **local LLM first**, then the on-server OCR (§18), then the AI provider, then a person.
+- Model: Ollama on the Mac, reached over Tailscale. Tested with `gemma4:12b` on the 42 operator-confirmed captchas: 24 exact, against 10 for OCR with the capitals fix. Each answer takes about 0.5 s once the model is loaded.
+- Settings:
+
+| Setting | Meaning |
+|---|---|
+| `captcha_llm_endpoint` | Ollama base URL, e.g. `http://100.89.202.113:11434`. Empty means the step is off (the default). |
+| `captcha_llm_model` | Default `gemma4:12b`. |
+| `captcha_llm_attempts` | Default 3. |
+| `captcha_llm_timeout_s` | Default 30. |
+| `captcha_answer_length` | Default 6; 0 allows 4–8. |
+
+- Request: `POST /api/generate` with `think:false`, temperature 0 and `keep_alive` 15m. The image is flattened onto white and enlarged 4× (LANCZOS), with the fixed prompt in `captcha_llm.PROMPT`. Don't change any of these without re-measuring.
+- The answer is reduced to letters and digits, since Gemma separates characters with spaces, dots or colons, and must be the expected length, which catches a stray word.
+- If the Mac can't be reached, the step is skipped for 5 minutes, so captchas go straight to OCR instead of waiting.
+- Log lines: `CAPTCHA read by the local LLM (try N)`, `Local LLM could not read this CAPTCHA: <why>`, `<site> captcha solved (LLM)` / `(LLM) was rejected`.
