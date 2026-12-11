@@ -554,7 +554,7 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - **Limits:** the "held until the queue is clear" state lives in the server process; if the server restarts in between, the job is re-queued normally and gets the 5-minute threshold again. A thread that never returns keeps one worker thread busy until restart (the slot itself is freed).
 - **Apps:** no change needed.
 
-## 16. CAPTCHA pushes for every manual captcha (READY 2026-12-09, not deployed yet)
+## 16. CAPTCHA pushes for every manual captcha — *superseded 2026-12-11 by §19 for server-side jobs* (READY 2026-12-09, not deployed yet)
 - Before this, only a job **started from an app** sent the "CAPTCHA needed" push, to the user who started it. Jobs the scheduler or the console started had no owner, so their captchas sent nothing.
 - Now a captcha from an ownerless job is pushed to the **captcha admins**. By default these are the active **org admins**. The optional setting `captcha_push_user_ids` (comma-separated client user ids) overrides that list. The push body names the context, e.g. `"Eprocure download <tender id>: <file>: solve the CAPTCHA to continue."`, with `thread_id="captcha"` and `captchaId`.
 - `GET /client/captcha/pending` returns the user's own captchas first. For a captcha admin it then also returns ownerless captchas that haven't expired. `POST /client/captcha/{id}/answer` accepts those from a captcha admin. Other users still see only their own. The admin console's `/admin/captchas/*` is unchanged, and whichever side answers first wins.
@@ -579,3 +579,14 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - The old NIC Selenium flow is unchanged and does not use OCR.
 - Docker image: `libgl1` and `libglib2.0-0` (needed by OpenCV) plus `ddddocr==1.6.1`. The model is loaded once at build time as a check, and on first use at run time.
 - **Letters and digits only (2026-12-11):** before submitting, the new-site solver checks every captcha answer (OCR, AI or typed by a person; surrounding spaces are trimmed). An answer containing anything else (an inner space, punctuation, a symbol or a non-Latin character) is never sent to the portal. It counts as a failed try, and the next try uses a fresh image, or asks the person again. OCR readings with such characters are rejected outright, not trimmed.
+
+## 19. Server-side captcha pushes go to BM Server only (READY 2026-12-11, not deployed: waits for the BM Server app build)
+- CAPTCHAs of **server-side jobs** (scheduled runs, console actions; no `requested_by_user_id`) are pushed **only to BM Server phones**, never to Bidwise or BM Pro. This replaces §16's captcha-admin push to Bidwise.
+  - No BM Server device registered means no push. The captcha still waits on the console / BM Server Captchas screen.
+- Jobs an app user started (download, portal search from Bidwise/BM Pro) still push to that user's own devices, as before.
+- `GET /client/captcha/pending` and `POST /client/captcha/{id}/answer` serve **only the user's own captchas** again. The ownerless-row access added in §16 was removed, so a Bidwise portal search can't pop up a scheduled job's captcha.
+- New admin routes (`x-admin-key`), storing tokens in table `admin_push_tokens` (token, apns_env, device_name, badge_count):
+  - `POST /admin/push/register` `{token (hex), apns_env: "production"|"development", device_name?}` → `{ok, devices}`. Calling it again refreshes the token and resets its badge.
+  - `POST /admin/push/unregister` `{token}`.
+- APNs: new app `"bmserver"`, topic `APNS_TOPIC_BMSERVER` (default `com.raku.s0995.bidmanager-server`). Push: `thread_id="captcha"`, `captchaId`, a body naming the context, and a per-device badge. Dead tokens are dropped.
+- **BM Server app to-do:** register for push after connecting (send the token to `/admin/push/register`), unregister on disconnect, and open the Captchas screen when a `thread="captcha"` push is tapped. The Push Notifications capability must be enabled for `com.raku.s0995.bidmanager-server`.

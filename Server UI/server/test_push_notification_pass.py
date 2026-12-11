@@ -307,7 +307,7 @@ class PushNotificationPassTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-    def _row(self, sql, args):
+    def _row(self, sql, args=()):
         conn = sqlite3.connect(core.DB_FILE)
         try:
             return conn.execute(sql, args).fetchone()
@@ -379,7 +379,7 @@ class PushNotificationPassTests(unittest.TestCase):
         conn.close()
         self.assertEqual(sorted(badges), [1, 1])
 
-    # -- captchas of jobs no app user started (scheduled / console) --
+    # -- captchas of server-side jobs (scheduled / console): BM Server phones only --
 
     def _make_org(self, members):
         conn = sqlite3.connect(core.DB_FILE)
@@ -393,71 +393,80 @@ class PushNotificationPassTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-    def _insert_unowned_captcha(self, cid="cap-sched", expires_in=120):
+    def _server_job(self, job_id="job-s", payload="{}"):
+        conn = sqlite3.connect(core.DB_FILE)
+        conn.execute("INSERT INTO background_jobs (id,action,status,created_at,payload_json) "
+                     "VALUES (?,'fetch_tenders','running',?,?)", (job_id, time.time(), payload))
+        conn.commit()
+        conn.close()
+
+    def test_admin_push_register_and_unregister(self):
+        token = "ab" * 32
+        out = api_server.admin_push_register(api_server.AdminPushRegister(token=token, apns_env="sandbox",
+                                                                          device_name="iPhone"))
+        self.assertEqual(out, {"ok": True, "devices": 1})
+        api_server.admin_push_register(api_server.AdminPushRegister(token=token))   # refresh, same row
+        self.assertEqual(self._row("SELECT COUNT(*), apns_env FROM admin_push_tokens"), (1, "production"))
+        with self.assertRaises(api_server.HTTPException):
+            api_server.admin_push_register(api_server.AdminPushRegister(token="not-a-token-zzzzzz"))
+        api_server.admin_push_unregister(api_server.AdminPushUnregister(token=token))
+        self.assertEqual(self._row("SELECT COUNT(*) FROM admin_push_tokens")[0], 0)
+
+    def test_server_job_captcha_goes_to_bm_server_only(self):
+        self._make_org({1: "admin", 2: "member"})
+        self._register_device(token="bidwise-admin-phone", user_id=1, app="bidwise")
+        self._register_device(token="bmpro-admin-phone", user_id=1, app="bmpro")
+        api_server.admin_push_register(api_server.AdminPushRegister(token="cd" * 32))
+        self._server_job()
+        ok = api_server.apns_push.PushResult(ok=True)
+        with mock.patch.object(api_server.apns_push, "send", return_value=ok) as fake_send:
+            api_server._create_and_wait_for_captcha("job-s", b"png", "MahaTenders organisations", 1.0)
+        self.assertEqual(fake_send.call_count, 1)
+        self.assertEqual(fake_send.call_args.args[0], "cd" * 32)
+        kw = fake_send.call_args.kwargs
+        self.assertEqual((kw["app"], kw["thread_id"], kw["badge"]), ("bmserver", "captcha", 1))
+        self.assertIn("MahaTenders organisations", kw["body"])
+
+    def test_server_job_captcha_without_bm_server_device_pushes_nobody(self):
+        self._make_org({1: "admin"})
+        self._register_device(token="bidwise-admin-phone", user_id=1, app="bidwise")
+        self._server_job()
+        with mock.patch.object(api_server.apns_push, "send") as fake_send:
+            api_server._create_and_wait_for_captcha("job-s", b"png", "x", 1.0)
+        fake_send.assert_not_called()
+
+    def test_dead_bm_server_token_is_dropped(self):
+        api_server.admin_push_register(api_server.AdminPushRegister(token="ef" * 32))
+        dead = api_server.apns_push.PushResult(ok=False, should_delete_token=True, error="Unregistered")
+        with mock.patch.object(api_server.apns_push, "send", return_value=dead):
+            self.assertEqual(api_server._push_admin_captcha_needed("req", "ctx"), 0)
+        self.assertEqual(self._row("SELECT COUNT(*) FROM admin_push_tokens")[0], 0)
+
+    def test_app_user_job_captcha_still_goes_to_that_user(self):
+        self._register_device(token="user-phone", user_id=1, app="bidwise")
+        api_server.admin_push_register(api_server.AdminPushRegister(token="aa" * 32))
+        self._server_job(payload='{"requested_by_user_id": 1}')
+        ok = api_server.apns_push.PushResult(ok=True)
+        with mock.patch.object(api_server.apns_push, "send", return_value=ok) as fake_send:
+            api_server._create_and_wait_for_captcha("job-s", b"png", "Portal search X", 1.0)
+        self.assertEqual([c.args[0] for c in fake_send.call_args_list], ["user-phone"])
+
+    def test_bidwise_admin_does_not_see_server_job_captchas(self):
+        self._make_org({1: "admin"})
         now = time.time()
         conn = sqlite3.connect(core.DB_FILE)
         conn.execute(
             "INSERT INTO captcha_requests (id,job_id,context,image_base64,status,created_at,expires_at,user_id) "
-            "VALUES (?,'job-s','Eprocure: Org A','aGVsbG8=','pending',?,?,NULL)",
-            (cid, now, now + expires_in),
-        )
+            "VALUES ('cap-sched','job-s','x','aGVsbG8=','pending',?,?,NULL)", (now, now + 120))
         conn.commit()
         conn.close()
-
-    def test_captcha_recipients_default_to_active_org_admins(self):
-        self._make_org({1: "admin", 2: "member", 3: "admin"})
-        conn = sqlite3.connect(core.DB_FILE)
-        conn.execute("UPDATE client_users SET status='suspended' WHERE id=3")
-        conn.commit()
-        conn.close()
-        with api_server.get_db() as conn:
-            self.assertEqual(api_server.captcha_push_recipients(conn), [1])
-
-    def test_captcha_recipients_setting_overrides_admins(self):
-        self._make_org({1: "admin", 2: "member"})
-        with mock.patch.object(core.ScraperBackend, "get_setting",
-                               side_effect=lambda k, d=None: "2, 7" if k == "captcha_push_user_ids" else d):
-            with api_server.get_db() as conn:
-                self.assertEqual(api_server.captcha_push_recipients(conn), [2, 7])
-
-    def test_unowned_job_captcha_is_pushed_to_admins_with_context(self):
-        self._make_org({1: "admin", 2: "member"})
-        self._register_device(token="admin-phone", user_id=1, app="bidwise")
-        self._register_device(token="member-phone", user_id=2, app="bidwise")
-        conn = sqlite3.connect(core.DB_FILE)
-        conn.execute("INSERT INTO background_jobs (id,action,status,created_at,payload_json) "
-                     "VALUES ('job-s','fetch_tenders','running',?,'{}')", (time.time(),))
-        conn.commit()
-        conn.close()
-        ok = api_server.apns_push.PushResult(ok=True)
-        with mock.patch.object(api_server.apns_push, "send", return_value=ok) as fake_send:
-            answer = api_server._create_and_wait_for_captcha("job-s", b"png", "Eprocure: Org A", 1.0)
-        self.assertIsNone(answer)  # nobody typed it; expired
-        self.assertEqual(fake_send.call_count, 1)
-        self.assertEqual(fake_send.call_args.args[0], "admin-phone")
-        self.assertEqual(fake_send.call_args.kwargs["thread_id"], "captcha")
-        self.assertIn("Eprocure: Org A", fake_send.call_args.kwargs["body"])
-
-    def test_admin_sees_and_answers_unowned_captcha_member_does_not(self):
-        self._make_org({1: "admin", 2: "member"})
-        self._insert_unowned_captcha()
-        self.assertIsNone(client_api.client_captcha_pending(user_id=2))
-        pending = client_api.client_captcha_pending(user_id=1)
-        self.assertEqual(pending["request_id"], "cap-sched")
-        self.assertEqual(pending["context"], "Eprocure: Org A")
-        with self.assertRaises(Exception):
-            client_api.client_answer_captcha("cap-sched", client_api.CaptchaAnswerRequest(text="X"), user_id=2)
-        result = client_api.client_answer_captcha("cap-sched", client_api.CaptchaAnswerRequest(text="AB12"), user_id=1)
-        self.assertEqual(result, {"ok": True})
-        conn = sqlite3.connect(core.DB_FILE)
-        row = conn.execute("SELECT status, response_text FROM captcha_requests WHERE id='cap-sched'").fetchone()
-        conn.close()
-        self.assertEqual(tuple(row), ("answered", "AB12"))
-
-    def test_expired_unowned_captcha_is_not_offered(self):
-        self._make_org({1: "admin"})
-        self._insert_unowned_captcha(expires_in=-5)
         self.assertIsNone(client_api.client_captcha_pending(user_id=1))
+
+    def test_bmserver_topic(self):
+        cfg = {"topic": "com.bmpro", "topic_bidwise": "com.bidwise", "topic_bmserver": "com.raku.s0995.bidmanager-server"}
+        self.assertEqual(api_server.apns_push.topic_for(cfg, "bmserver"), "com.raku.s0995.bidmanager-server")
+        self.assertEqual(api_server.apns_push.topic_for(cfg, "bidwise"), "com.bidwise")
+        self.assertEqual(api_server.apns_push.topic_for(cfg, "bmpro"), "com.bmpro")
 
     def test_answer_captcha_succeeds_for_owner_via_client_api(self):
         now = time.time()

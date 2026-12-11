@@ -1658,6 +1658,16 @@ def _init_db_schema(conn):
         FOREIGN KEY(user_id) REFERENCES client_users(id)
     )''')
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_client_push_tokens_token ON client_push_tokens(token)")
+    # Operator phones running BM Server (Server Mobile App, admin key, no client account):
+    # they get the pushes for server-side work, e.g. CAPTCHAs of scheduled / console jobs.
+    c.execute('''CREATE TABLE IF NOT EXISTS admin_push_tokens (
+        token TEXT PRIMARY KEY,
+        apns_env TEXT NOT NULL DEFAULT 'production',
+        device_name TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        last_seen_at REAL NOT NULL,
+        badge_count INTEGER NOT NULL DEFAULT 0
+    )''')
     c.execute("CREATE INDEX IF NOT EXISTS idx_client_push_tokens_user ON client_push_tokens(user_id)")
     # badge_count: server-tracked running APNs badge number per device (see
     # apns_push.py's `badge` kwarg) -- without the iOS app icon badge never
@@ -1740,6 +1750,7 @@ def _init_db_schema(conn):
                 "client_activity_log": ("created_at",),
                 "client_user_sync": ("updated_at",),
                 "client_push_tokens": ("created_at", "last_seen_at", "last_pushed_at"),
+                "admin_push_tokens": ("created_at", "last_seen_at"),
                 "client_orgs": ("created_at",),
                 "client_org_members": ("joined_at",),
                 "client_org_join_requests": ("created_at", "decided_at"),

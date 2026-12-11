@@ -28,3 +28,6 @@
 ----
 2026-12-11 16:29
 - Captcha answers (OCR, Gemini or typed) are checked to be letters and digits only before they are sent; anything else is refused and a fresh captcha is tried.
+----
+2026-12-11 16:49
+- CAPTCHA pushes for scheduled/console jobs now go only to the BM Server app (not Bidwise); app-started jobs still notify the user who started them.

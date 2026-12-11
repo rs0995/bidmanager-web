@@ -44,8 +44,9 @@ from typing import Any, Optional
 import httpx
 import jwt
 
-APPS = ("bmpro", "bidwise")
+APPS = ("bmpro", "bidwise", "bmserver")
 _DEFAULT_BIDWISE_TOPIC = "com.raku.s0995.bidwise"
+_DEFAULT_BMSERVER_TOPIC = "com.raku.s0995.bidmanager-server"  # BM Server (Server Mobile App)
 
 _PROD_HOST = "https://api.push.apple.com"
 _SANDBOX_HOST = "https://api.sandbox.push.apple.com"
@@ -81,12 +82,17 @@ def _config() -> Optional[dict[str, str]]:
         "key_path": key_path, "key_id": key_id, "team_id": team_id,
         "topic": topic, "environment": environment,
         "topic_bidwise": _env("APNS_TOPIC_BIDWISE") or _DEFAULT_BIDWISE_TOPIC,
+        "topic_bmserver": _env("APNS_TOPIC_BMSERVER") or _DEFAULT_BMSERVER_TOPIC,
     }
 
 
 def topic_for(cfg: dict[str, str], app: str) -> str:
-    """Bundle id to send a token's pushes to: Bidwise's, else BM Pro's."""
-    return cfg["topic_bidwise"] if app == "bidwise" else cfg["topic"]
+    """Bundle id to send a token's pushes to: Bidwise's, BM Server's, else BM Pro's."""
+    if app == "bidwise":
+        return cfg["topic_bidwise"]
+    if app == "bmserver":
+        return cfg.get("topic_bmserver") or _DEFAULT_BMSERVER_TOPIC
+    return cfg["topic"]
 
 
 def _auth_token(cfg: dict[str, str]) -> str:

@@ -1315,14 +1315,6 @@ class CaptchaAnswerRequest(BaseModel):
     text: str = Field(max_length=200)
 
 
-def _answers_unowned_captchas(conn: Any, user_id: int) -> bool:
-    import api_server  # deferred: api_server imports this module at load time
-    try:
-        return int(user_id) in api_server.captcha_push_recipients(conn)
-    except Exception:
-        return False
-
-
 @router.get("/captcha/pending")
 def client_captcha_pending(
     user_id: int = Depends(require_client_user),
@@ -1333,14 +1325,6 @@ def client_captcha_pending(
             "WHERE user_id=? AND status='pending' ORDER BY created_at ASC LIMIT 1",
             (user_id,),
         ).fetchone()
-        if not row and _answers_unowned_captchas(conn, user_id):
-            # Scheduled / console jobs' captchas go to the captcha admins.
-            row = conn.execute(
-                "SELECT id, image_base64, context FROM captcha_requests "
-                "WHERE user_id IS NULL AND status='pending' AND expires_at>=? "
-                "ORDER BY created_at ASC LIMIT 1",
-                (time.time(),),
-            ).fetchone()
     if not row:
         return None
     return {"request_id": str(row[0]), "image_base64": str(row[1] or ""), "context": str(row[2] or "captcha")}
@@ -1363,11 +1347,6 @@ def client_answer_captcha(
             "SELECT id FROM captcha_requests WHERE id=? AND user_id=? AND status='pending'",
             (captcha_id, user_id),
         ).fetchone()
-        if not row and _answers_unowned_captchas(conn, user_id):
-            row = conn.execute(
-                "SELECT id FROM captcha_requests WHERE id=? AND user_id IS NULL AND status='pending'",
-                (captcha_id,),
-            ).fetchone()
     if not row:
         raise HTTPException(404, "Captcha request not found or already resolved.")
     import api_server  # deferred: api_server imports this module at load time

@@ -31,7 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Import your existing backend logic
 # Make sure app_core.py is in the same directory or on PYTHONPATH
@@ -2442,31 +2442,49 @@ def _requeue_or_fail_job(job_id: str, error_message: str, logs: list[str]) -> bo
     return False
 
 
-def captcha_push_recipients(conn) -> list[int]:
-    """Who answers CAPTCHAs of jobs no app user started (scheduled runs, the
-    admin console): setting `captcha_push_user_ids` (comma-separated client
-    user ids) when set, otherwise every active org admin."""
-    raw = str(core.ScraperBackend.get_setting("captcha_push_user_ids", "") or "")
-    ids = [int(p) for p in re.split(r"[\s,;]+", raw) if p.strip().isdigit()]
-    if not ids:
-        ids = [int(r[0]) for r in conn.execute(
-            "SELECT DISTINCT m.user_id FROM client_org_members m "
-            "JOIN client_users u ON u.id = m.user_id "
-            "WHERE m.role='admin' AND u.status='active'"
-        ).fetchall()]
-    return sorted(set(ids))
+def _captcha_push_body(context: str) -> str:
+    what = str(context or "").strip()
+    return (f"{what[:120]}: solve the CAPTCHA to continue." if what and what != "captcha"
+            else "A job needs a CAPTCHA solved to continue.")
+
+
+def _push_admin_captcha_needed(request_id: str, context: str = "") -> int:
+    """APNs push to every registered BM Server device (admin_push_tokens) for a CAPTCHA
+    of a server-side job. Dead tokens are dropped. Best-effort; returns pushes sent."""
+    sent = 0
+    try:
+        with get_db() as conn:
+            tokens = conn.execute("SELECT token, apns_env FROM admin_push_tokens").fetchall()
+        for token, apns_env in tokens:
+            with get_db() as conn:
+                conn.execute("UPDATE admin_push_tokens SET badge_count=badge_count+1 WHERE token=?", (token,))
+                badge = conn.execute("SELECT badge_count FROM admin_push_tokens WHERE token=?", (token,)).fetchone()
+                conn.commit()
+            result = apns_push.send(
+                token, title="CAPTCHA needed", body=_captcha_push_body(context),
+                thread_id="captcha", extra={"captchaId": request_id},
+                badge=int(badge[0]) if badge else None,
+                app="bmserver", environment=apns_env,
+            )
+            if result.ok:
+                sent += 1
+            elif result.should_delete_token:
+                with get_db() as conn:
+                    conn.execute("DELETE FROM admin_push_tokens WHERE token=?", (token,))
+                    conn.commit()
+    except Exception:
+        pass
+    return sent
 
 
 def _push_captcha_needed(user_ids, request_id: str, context: str = "") -> None:
-    """Real APNs push the moment a CAPTCHA request row is created -- to the
-    user who started the job, or for unowned jobs to captcha_push_recipients().
+    """Real APNs push the moment a CAPTCHA request row is created for a job an app
+    user started -- to that user's devices (server-side jobs: _push_admin_captcha_needed).
     Deliberately NOT routed through addAlert()'s client-side path (no
     push-received listener anywhere calls addAlert, so this never shows up in
     the Alerts tab/feed, by construction, not by a special-case filter).
     Best-effort."""
-    what = str(context or "").strip()
-    body = (f"{what[:120]}: solve the CAPTCHA to continue." if what and what != "captcha"
-            else "A job needs a CAPTCHA solved to continue.")
+    body = _captcha_push_body(context)
     try:
         ids = [int(u) for u in (user_ids if isinstance(user_ids, (list, tuple, set)) else [user_ids])]
         if not ids:
@@ -4520,14 +4538,9 @@ def _create_and_wait_for_captcha(job_id: str, image_data, context: str, timeout:
     if user_id:
         _push_captcha_needed([int(user_id)], request_id, context)
     else:
-        # Scheduled / console jobs: nobody asked, so the captcha admins get it
-        # (and see it on /client/captcha/pending, which shows them unowned rows).
-        try:
-            with get_db() as conn:
-                recipients = captcha_push_recipients(conn)
-        except Exception:
-            recipients = []
-        _push_captcha_needed(recipients, request_id, context)
+        # Server-side work (scheduled / console jobs): only the operator's BM Server
+        # phones are notified -- never the Bidwise / BM Pro apps.
+        _push_admin_captcha_needed(request_id, context)
 
     while time.time() < expires:
         core.check_job_cancelled()
@@ -6432,6 +6445,16 @@ class AdminCaptchaAnswer(BaseModel):
     answer: str = ""
 
 
+class AdminPushRegister(BaseModel):
+    token: str = Field(min_length=16, max_length=200)
+    apns_env: str = "production"
+    device_name: str = Field(default="", max_length=120)
+
+
+class AdminPushUnregister(BaseModel):
+    token: str = Field(min_length=1, max_length=200)
+
+
 class AdminCaptchaSkip(BaseModel):
     action: str = "requeue"
 
@@ -7710,6 +7733,35 @@ def admin_refresh_captcha(captcha_id: str, _auth: None = Depends(require_admin_k
     if not pending or pending.get("id") != captcha_id:
         raise HTTPException(404, "Captcha not found or already resolved")
     return {"id": pending["id"], "image": pending["image"]}
+
+
+@app.post("/admin/push/register")
+def admin_push_register(body: AdminPushRegister, _auth: None = Depends(require_admin_key)):
+    """A BM Server phone's APNs token. It then gets the server-side pushes (captchas of
+    scheduled / console jobs). Re-registering the same token refreshes it and clears its badge."""
+    token = str(body.token).strip()
+    if not re.fullmatch(r"[0-9A-Fa-f]{16,200}", token):
+        raise HTTPException(400, "Invalid device token.")
+    env = "development" if str(body.apns_env or "").strip().lower() in {"development", "sandbox"} else "production"
+    now = time.time()
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO admin_push_tokens (token, apns_env, device_name, created_at, last_seen_at, badge_count) "
+            "VALUES (?,?,?,?,?,0) ON CONFLICT(token) DO UPDATE SET apns_env=excluded.apns_env, "
+            "device_name=excluded.device_name, last_seen_at=excluded.last_seen_at, badge_count=0",
+            (token, env, str(body.device_name or "").strip(), now, now),
+        )
+        count = conn.execute("SELECT COUNT(*) FROM admin_push_tokens").fetchone()[0]
+        conn.commit()
+    return {"ok": True, "devices": int(count)}
+
+
+@app.post("/admin/push/unregister")
+def admin_push_unregister(body: AdminPushUnregister, _auth: None = Depends(require_admin_key)):
+    with get_db() as conn:
+        conn.execute("DELETE FROM admin_push_tokens WHERE token=?", (str(body.token).strip(),))
+        conn.commit()
+    return {"ok": True}
 
 
 @app.get("/admin/captchas/stats")
