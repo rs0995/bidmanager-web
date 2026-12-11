@@ -3,7 +3,8 @@
 NIC's new portals (Eprocure, MahaTenders, ETenders, Rajasthan) serve 6-character alphanumeric
 captchas as a PNG with a *transparent* background, black letters and a few coloured noise pixels.
 OCR engines read transparent pixels as black, so the image is first put on white and reduced to
-its black glyph pixels; ddddocr then reads it in a few milliseconds.
+its black glyph pixels; ddddocr then reads it in a few milliseconds, decoded so that only
+letters and digits can come out (``decode_alnum``).
 
 ``read(image_bytes)`` returns the text or None (engine unavailable, or not 4-8 letters/digits).
 The result is only a guess: callers submit it and fall back to the AI provider / a person when the
@@ -67,8 +68,48 @@ def prepare(image_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+ALNUM = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def decode_alnum(frames, charset):
+    """CTC-decode the model's per-position scores so the answer can only contain letters and
+    digits. ``frames`` is (positions x classes), ``charset[0]`` is the CTC blank. Where a symbol,
+    space or non-Latin character would win a position, the best-scoring letter/digit is used
+    instead (dropping it would shorten the answer); blanks and repeats collapse as usual."""
+    import numpy as np
+
+    letters = np.array([i for i, c in enumerate(charset) if c in ALNUM])
+    picked = []
+    for scores in frames:
+        top = int(np.argmax(scores))
+        if top != 0 and charset[top] not in ALNUM:
+            top = int(letters[np.argmax(scores[letters])])
+        picked.append(top)
+    out, prev = [], None
+    for idx in picked:
+        if idx != prev and idx != 0:
+            out.append(charset[idx])
+        prev = idx
+    return "".join(out)
+
+
+def _alnum_reading(engine, prepared: bytes):
+    """Run the ONNX model directly and decode with decode_alnum (ddddocr 1.6's own charset
+    limit only deletes disallowed characters after choosing them). None if ddddocr's internals
+    differ from 1.6.x, so read() falls back to the plain reading + strict filter."""
+    from PIL import Image
+
+    core = getattr(engine, "ocr_engine", None)
+    if core is None or not hasattr(core, "_preprocess_image") or not hasattr(core, "session"):
+        return None
+    array = core._preprocess_image(Image.open(io.BytesIO(prepared)), False)
+    output = core.session.run(None, {core.session.get_inputs()[0].name: array})[0]
+    frames = output[:, 0, :] if output.shape[1] == 1 else output[0]
+    return decode_alnum(frames, core.charset_manager.get_charset())
+
+
 def read(image_bytes: bytes):
-    """Best-effort OCR of one captcha image. Returns the text or None."""
+    """Best-effort OCR of one captcha image. Returns letters and digits only, or None."""
     if not image_bytes:
         return None
     engine = _get_engine()
@@ -80,7 +121,12 @@ def read(image_bytes: bytes):
         prepared = image_bytes
     try:
         with _lock:  # one inference at a time; the model is tiny
-            text = engine.classification(prepared)
+            try:
+                text = _alnum_reading(engine, prepared)
+            except Exception:
+                text = None
+            if text is None:
+                text = engine.classification(prepared)
     except Exception:
         return None
     # Letters and digits only: a reading with any other character (space, punctuation, a symbol

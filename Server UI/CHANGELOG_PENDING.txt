@@ -31,3 +31,6 @@
 ----
 2026-12-11 16:49
 - CAPTCHA pushes for scheduled/console jobs now go only to the BM Server app (not Bidwise); app-started jobs still notify the user who started them.
+----
+2026-12-11 17:38
+- On-server captcha OCR can now only produce letters and digits; it reads more real captchas correctly (5 of 7 ignoring capitals, up from 3).

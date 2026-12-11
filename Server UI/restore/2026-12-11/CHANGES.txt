@@ -21,3 +21,7 @@
   server/api_server.py: POST /admin/push/register, /admin/push/unregister; _push_admin_captcha_needed() for ownerless job captchas (replaces the captcha-admin push to Bidwise); captcha_push_recipients removed.
   server/client_api.py: ownerless-captcha access for Bidwise admins removed (back to own captchas only).
   Tests: test_push_notification_pass.py. API_CHANGES.md s19. NOT deployed: waits for the BM Server app push build.
+----
+2026-12-11 17:38  captcha OCR: alphanumeric-only decoding
+  server/captcha_ocr.py: decode_alnum() masks non-alphanumeric classes per CTC position (best letter/digit replaces a winning symbol); read() runs the ONNX session directly, falls back to classification() + strict filter.
+  Tests: test_captcha_ocr.py (DecodeTests, 7 labelled real captchas in test_fixtures/captcha). API_CHANGES.md s18.

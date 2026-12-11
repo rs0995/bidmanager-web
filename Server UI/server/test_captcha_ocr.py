@@ -39,14 +39,41 @@ class PrepareTests(unittest.TestCase):
             self.assertEqual(captcha_ocr.read(b"x"), "AB12cd")    # surrounding whitespace is fine
 
 
+class DecodeTests(unittest.TestCase):
+    def test_symbols_never_win_a_position(self):
+        import numpy as np
+        charset = ["", "a", ";", "B", "丁", "7"]
+        def frame(best, second=None):
+            f = np.zeros(len(charset)); f[charset.index(best)] = 5
+            if second is not None:
+                f[charset.index(second)] = 3
+            return f
+        frames = [frame("a"), frame("a"), frame(""), frame(";", "B"), frame("丁", "7"), frame("")]
+        self.assertEqual(captcha_ocr.decode_alnum(np.array(frames), charset), "aB7")
+        # A blank between two equal letters keeps both.
+        self.assertEqual(captcha_ocr.decode_alnum(np.array([frame("a"), frame(""), frame("a")]), charset), "aa")
+
+
 @unittest.skipUnless(captcha_ocr.available(), "ddddocr not installed")
 class RealCaptchaTests(unittest.TestCase):
     """Two real portal captchas (answers typed by the operator)."""
 
     def test_reads_portal_captchas(self):
+        """Seven real portal captchas, answers typed by the operator (file name = answer).
+        Baseline 2026-12-11: 1 exact, 5 of 7 ignoring capitals; never a non-alphanumeric answer."""
+        exact = ignoring_case = 0
+        for path in sorted(FIXTURES.glob("nic_*.png")):
+            truth = path.stem[4:]
+            text = captcha_ocr.read(path.read_bytes())
+            self.assertIsNotNone(text, path.name)
+            self.assertRegex(text, r"^[A-Za-z0-9]+$", path.name)
+            exact += text == truth
+            ignoring_case += text.lower() == truth.lower()
+        self.assertGreaterEqual(exact, 1)
+        self.assertGreaterEqual(ignoring_case, 5)
         self.assertEqual(captcha_ocr.read((FIXTURES / "nic_62bXz2.png").read_bytes()), "62bXz2")
-        # Characters right; the model sometimes misses capitals (the portal then asks again).
-        self.assertEqual(captcha_ocr.read((FIXTURES / "nic_eBP5jB.png").read_bytes()).lower(), "ebp5jb")
+        # A symbol and a non-Latin character used to win positions here; now letters do.
+        self.assertEqual(captcha_ocr.read((FIXTURES / "nic_YTAXEP.png").read_bytes()).lower(), "ytaxep")
 
 
 class SolverTests(unittest.TestCase):
