@@ -1,4 +1,6 @@
 import UIKit
+import UserNotifications
+import BMServerPush
 import React
 import React_RCTAppDelegate
 import ReactAppDependencyProvider
@@ -21,6 +23,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     reactNativeDelegate = delegate
     reactNativeFactory = factory
 
+    // Before React starts, so a notification tap that launches the app is caught.
+    UNUserNotificationCenter.current().delegate = BMServerPushCenter.shared
+
     window = UIWindow(frame: UIScreen.main.bounds)
 
     factory.startReactNative(
@@ -30,6 +35,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     )
 
     return true
+  }
+
+  func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    BMServerPushCenter.shared.didRegister(deviceToken: deviceToken)
+  }
+
+  func application(
+    _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    BMServerPushCenter.shared.didFailToRegister(error: error)
   }
 }
 

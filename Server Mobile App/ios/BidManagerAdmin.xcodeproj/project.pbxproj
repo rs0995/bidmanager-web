@@ -304,6 +304,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = BidManagerAdmin/BidManagerAdmin.entitlements;
 				CURRENT_PROJECT_VERSION = 6;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = BidManagerAdmin/Info.plist;
@@ -334,6 +335,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = BidManagerAdmin/BidManagerAdmin.entitlements;
 				CURRENT_PROJECT_VERSION = 6;
 				INFOPLIST_FILE = BidManagerAdmin/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;

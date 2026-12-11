@@ -215,6 +215,17 @@ export function createApi(base: string, adminKey: string) {
     skipCaptcha: (id: string, action: 'requeue' | 'abandon') =>
       post(`/admin/captchas/${q(id)}/skip`, { action }),
 
+    /* Push (server 2026-12-11, API_CHANGES §19): this phone gets the captcha pushes
+       of server-side jobs. Older servers answer 404, which callers ignore. */
+    registerPush: (token: string, apnsEnv: 'production' | 'development', deviceName = '') =>
+      post<{ ok: boolean; devices: number }>('/admin/push/register', {
+        token,
+        apns_env: apnsEnv,
+        device_name: deviceName,
+      }),
+    unregisterPush: (token: string) =>
+      post<{ ok: boolean }>('/admin/push/unregister', { token }),
+
     /* Scraper */
     websites: () => get<Website[]>('/v1/websites'),
     addWebsite: (name: string, url: string, statusUrl: string) =>

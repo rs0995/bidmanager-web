@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Platform } from 'react-native';
 import {
   DefaultTheme,
   LinkingOptions,
   NavigationContainer,
+  NavigationContainerRef,
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { usePushNotifications } from '../../state/pushNotifications';
 import { useSession } from '../../state/session';
 import { useTheme } from '../../theme';
 import { ArchiveScreen } from '../screens/ArchiveScreen';
@@ -62,6 +64,8 @@ const webLinking: LinkingOptions<RootStackParamList> | undefined =
 export function RootNavigator() {
   const t = useTheme();
   const { ready, adminKey } = useSession();
+  const navRef = useRef<NavigationContainerRef<RootStackParamList>>(null);
+  usePushNotifications(navRef);
   const navTheme = {
     ...DefaultTheme,
     dark: false,
@@ -81,6 +85,7 @@ export function RootNavigator() {
   // Without a key the preview URL must not skip the Connect screen.
   return (
     <NavigationContainer
+      ref={navRef}
       theme={navTheme}
       linking={adminKey ? webLinking : undefined}
     >

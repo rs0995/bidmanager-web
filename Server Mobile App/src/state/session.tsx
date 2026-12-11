@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { DEFAULT_ADMIN_KEY } from '../lib/adminKey.local';
 import { Api, createApi } from '../lib/api';
 import { ENVIRONMENTS, EnvKey } from '../lib/environments';
-import { secureStorage } from '../platform';
+import { push, secureStorage } from '../platform';
 
 // Connection state for the whole app: which server, the admin key, whether the
 // server answers, and how many captchas are waiting. Mirrors the desktop header:
@@ -113,6 +113,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         env,
         bases: { ...profile.bases, [env]: nextBase.replace(/\/+$/, '') },
       };
+      // This phone stops getting the previous server's captcha pushes (best-effort;
+      // the new server registers it again once connected).
+      const token = await push.getToken().catch(() => null);
+      if (token) api.unregisterPush(token).catch(() => {});
       await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(next));
       await secureStorage.set(ADMIN_KEY, key);
       // Drop everything cached for the previous server / key.
@@ -120,7 +124,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setProfile(next);
       setAdminKey(key);
     },
-    [profile.bases, queryClient],
+    [profile.bases, queryClient, api],
   );
 
   const value = useMemo<Session>(

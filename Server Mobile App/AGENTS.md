@@ -11,7 +11,10 @@ Phone admin console for the BidManager server. It mirrors the desktop **Server U
 - **Bare React Native 0.86 + TypeScript.** No Expo in any form (no `expo-*`, EAS, prebuild).
 - **No hand-written native code** (Swift / Obj-C / Kotlin) beyond the RN template files.
   Native features come from community libraries that support RN 0.86 + New Architecture.
-- **All native access goes through `src/platform/*`** (secureStorage, clipboard…). Screens
+  **One approved exception (2026-12-11): `ios/BMServerPush/`**, a copy of Bidwise's `BidwisePush`
+  module (APNs token, permission, foreground banners, taps), wired in `AppDelegate.swift` and the
+  Podfile, with `BidManagerAdmin.entitlements` (aps-environment). Keep it in step with Bidwise's.
+- **All native access goes through `src/platform/*`** (secureStorage, clipboard, push…). Screens
   never import a native library directly.
 - iOS first. Android is scaffolded but not built yet.
 
@@ -95,3 +98,14 @@ Status against API_CHANGES.md (2026-10-24): §1 organisations and section permis
 operator switch here: `portal_search` is the fifth section, **off by default** (missing = default
 via `SECTION_DEFAULTS` / `sectionOn` in `src/components/OrgPieces.tsx`), shown as a "Portal
 search" pill on Users and labelled in Jobs. There's no Captcha row: captcha is never gated.
+
+## Push notifications (2026-12-11, server API_CHANGES §19)
+CAPTCHAs of server-side jobs (scheduled runs, console actions) are pushed **only to BM Server phones**;
+Bidwise/BM Pro no longer get them. `src/state/pushNotifications.tsx` (used by `RootNavigator`):
+- once connected, asks for permission and registers the APNs token with `POST /admin/push/register`
+  (`apns_env` development in Debug, production otherwise) on every launch / server change;
+  `connect()` unregisters the token from the previous server;
+- the app badge follows the waiting-captcha count;
+- tapping a `thread="captcha"` push (also one that launched the app) opens **Captchas**.
+The Push Notifications capability must be on for `com.raku.s0995.bidmanager-server` in the Apple
+developer account. Tests: `__tests__/push.test.tsx` (mocked platform push).

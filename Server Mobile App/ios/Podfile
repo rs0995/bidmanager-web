@@ -17,6 +17,10 @@ end
 target 'BidManagerAdmin' do
   config = use_native_modules!
 
+  # Push notifications: a copy of Bidwise's BidwisePush module (approved 2026-12-11 as the one
+  # exception to "no hand-written native code").
+  pod 'BMServerPush', :path => './BMServerPush'
+
   use_react_native!(
     :path => config[:reactNativePath],
     # An absolute path to your application root.
