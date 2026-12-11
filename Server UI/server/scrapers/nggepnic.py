@@ -307,6 +307,14 @@ def _website(website_id):
 # ---------------------------------------------------------------------------
 # Captcha
 # ---------------------------------------------------------------------------
+_CAPTCHA_ANSWER = re.compile(r"[A-Za-z0-9]+")
+
+
+def is_valid_captcha_answer(answer) -> bool:
+    """Letters and digits only (no spaces, punctuation or other symbols)."""
+    return bool(_CAPTCHA_ANSWER.fullmatch(str(answer or "")))
+
+
 def _is_invalid_captcha(data) -> bool:
     if not isinstance(data, dict):
         return False
@@ -379,6 +387,12 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
                 return None
             source = "manual"
 
+        answer = str(answer).strip()
+        if not is_valid_captcha_answer(answer):
+            # The portal's captchas are letters and digits only; never submit anything else.
+            core.log_to_gui(f"{client.label} captcha answer from {source} rejected before submitting: "
+                            "only letters and digits are allowed.")
+            continue
         status, data = call(answer)
         if accepted(status, data):
             core.log_to_gui(f"{client.label} captcha solved ({source}).")

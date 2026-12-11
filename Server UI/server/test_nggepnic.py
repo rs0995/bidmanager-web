@@ -780,6 +780,37 @@ class NggepnicStatusTests(unittest.TestCase):
         self.assertEqual(url, "https://eprocure.gov.in/nggepnic/#/TenderStatus")
 
 
+class CaptchaAnswerCheckTests(unittest.TestCase):
+    tearDown = NggepnicTests.tearDown
+    _rows = NggepnicTests._rows
+
+    def setUp(self):
+        NggepnicTests.setUp(self)
+
+    def test_answers_with_special_characters_are_never_submitted(self):
+        # AI: two bad answers, then a good one. Manual is not needed.
+        core.ScraperBackend.solve_captcha_with_ai.side_effect = ["GO0D-1", "GOOD 2", self.portal.correct]
+        self.assertTrue(nggepnic.fetch_organisations(self.website_id))
+        submitted = [c[3] for c in self.portal.calls if c[3] is not None]
+        self.assertEqual(submitted, [self.portal.correct])
+        self.assertEqual(self.portal.captcha_fetches, 3)
+
+    def test_manual_answer_with_symbols_asks_again(self):
+        core.ScraperBackend.solve_captcha_with_ai.return_value = None
+        with mock.patch.object(core, "request_manual_captcha",
+                               side_effect=["AB#12C", f" {self.portal.correct} "]) as manual:
+            self.assertTrue(nggepnic.fetch_organisations(self.website_id))
+        self.assertEqual(manual.call_count, 2)
+        submitted = [c[3] for c in self.portal.calls if c[3] is not None]
+        self.assertEqual(submitted, [self.portal.correct])   # trimmed, and the bad one never sent
+
+    def test_is_valid_captcha_answer(self):
+        ok = nggepnic.is_valid_captcha_answer
+        self.assertTrue(ok("aB3dE9"))
+        for bad in ("", "ab c", "ab-c", "ab_c", "abc!", "ab\nc", "é12345", None):
+            self.assertFalse(ok(bad), bad)
+
+
 class NggepnicParsingTests(unittest.TestCase):
     def test_summary_documents(self):
         download_id, docs = nggepnic.summary_documents(make_summary("W"))

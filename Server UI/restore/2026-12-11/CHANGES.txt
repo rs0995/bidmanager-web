@@ -9,3 +9,8 @@
   server/scrapers/nggepnic.py: solver budget = OCR tries + AI tries (no AI tries / no waits when provider is manual).
   server/Dockerfile: libgl1 libglib2.0-0; ddddocr model load check. server/requirements.txt: ddddocr==1.6.1.
   Tests: test_captcha_ocr.py (+ test_fixtures/captcha), test_nggepnic.py fixed attempt budget. API_CHANGES.md s18.
+----
+2026-12-11 16:29  captcha answers: letters and digits only
+  server/scrapers/nggepnic.py: is_valid_captcha_answer(); _solve_with_captcha trims and refuses any OCR/AI/manual answer with non-alphanumeric characters (not submitted, counts as a failed try).
+  server/captcha_ocr.py: readings with other characters are rejected instead of stripped.
+  Tests: test_nggepnic.py CaptchaAnswerCheckTests, test_captcha_ocr.py. API_CHANGES.md s18.

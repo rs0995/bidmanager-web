@@ -30,11 +30,13 @@ class PrepareTests(unittest.TestCase):
 
     def test_implausible_text_is_rejected(self):
         engine = mock.Mock()
-        engine.classification.side_effect = ["ab", "a b-c!d1", "由"]
+        engine.classification.side_effect = ["ab", "ab-c1d", "ab c1d", "由由由由", " AB12cd "]
         with mock.patch.object(captcha_ocr, "_get_engine", return_value=engine):
-            self.assertIsNone(captcha_ocr.read(b"x"))
-            self.assertEqual(captcha_ocr.read(b"x"), "abcd1")
-            self.assertIsNone(captcha_ocr.read(b"x"))
+            self.assertIsNone(captcha_ocr.read(b"x"))             # too short
+            self.assertIsNone(captcha_ocr.read(b"x"))             # special character: rejected, not trimmed
+            self.assertIsNone(captcha_ocr.read(b"x"))             # inner space
+            self.assertIsNone(captcha_ocr.read(b"x"))             # non-Latin
+            self.assertEqual(captcha_ocr.read(b"x"), "AB12cd")    # surrounding whitespace is fine
 
 
 @unittest.skipUnless(captcha_ocr.available(), "ddddocr not installed")

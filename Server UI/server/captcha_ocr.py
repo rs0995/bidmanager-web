@@ -5,7 +5,7 @@ captchas as a PNG with a *transparent* background, black letters and a few colou
 OCR engines read transparent pixels as black, so the image is first put on white and reduced to
 its black glyph pixels; ddddocr then reads it in a few milliseconds.
 
-``read(image_bytes)`` returns the text or None (engine unavailable, or nothing plausible read).
+``read(image_bytes)`` returns the text or None (engine unavailable, or not 4-8 letters/digits).
 The result is only a guess: callers submit it and fall back to the AI provider / a person when the
 portal rejects it.
 """
@@ -83,5 +83,7 @@ def read(image_bytes: bytes):
             text = engine.classification(prepared)
     except Exception:
         return None
-    text = re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
+    # Letters and digits only: a reading with any other character (space, punctuation, a symbol
+    # the model hallucinated) is rejected, not trimmed, so a half-read answer is never submitted.
+    text = str(text or "").strip()
     return text if _PLAUSIBLE.match(text) else None
