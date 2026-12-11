@@ -6399,6 +6399,16 @@ ADMIN_CONFIG_KEYS = {
     "captcha_handover_after_attempts": "2",
     "captcha_manual_wait_s": "180",
     "captcha_alert_channel": "desktop",
+    # New-site captcha solvers (API_CHANGES 18 + 20): local vision LLM first (off while the
+    # endpoint is empty), then the on-server OCR, then the AI provider, then a person.
+    "captcha_llm_endpoint": "",
+    "captcha_llm_model": "gemma4:12b",
+    "captcha_llm_attempts": "3",
+    "captcha_llm_timeout_s": "30",
+    "captcha_answer_length": "6",
+    "captcha_ocr_enabled": "true",
+    "captcha_ocr_attempts": "3",
+    "captcha_ocr_case_fix": "false",
     "max_file_size_mb": "80",
     "allowed_extensions": "pdf, zip, rar, xls, xlsx, doc, docx",
     "gcs_bucket": "",

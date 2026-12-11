@@ -115,3 +115,25 @@ class SolverOrderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdminConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._old = core.DB_FILE
+        self._tmp = tempfile.TemporaryDirectory(prefix="bidmanager-llmcfg-", ignore_cleanup_errors=True)
+        core.DB_FILE = os.path.join(self._tmp.name, "cfg.db")
+        core.init_db()
+
+    def tearDown(self):
+        for key, value in (("captcha_llm_endpoint", ""), ("captcha_ocr_attempts", "3"), ("captcha_ocr_case_fix", "false")):
+            core.ScraperBackend.set_setting(key, value)
+        core.DB_FILE = self._old
+        self._tmp.cleanup()
+
+    def test_console_can_set_the_new_captcha_settings(self):
+        import api_server
+        api_server.admin_put_config(api_server.AdminConfigPatch(settings={
+            "captcha_llm_endpoint": "http://mac:11434", "captcha_ocr_attempts": "6", "captcha_ocr_case_fix": "true"}))
+        self.assertEqual(core.ScraperBackend.get_setting("captcha_llm_endpoint", ""), "http://mac:11434")
+        self.assertEqual(core.ScraperBackend.local_llm_attempts(), 3)
+        self.assertTrue(core.setting_bool("captcha_ocr_case_fix", False))

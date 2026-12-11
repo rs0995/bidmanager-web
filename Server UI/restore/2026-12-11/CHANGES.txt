@@ -40,3 +40,5 @@
   server/app_core.py: local_llm_attempts(), captcha_attempt_source(); auto_captcha_attempts = LLM + OCR + AI; solve_captcha_with_ai routes try N to LLM / OCR / AI (llm/ocr counts pinned per solve).
   server/scrapers/nggepnic.py: pins the LLM/OCR split per solve, labels tries LLM/OCR/AI.
   Tests: test_captcha_llm.py (mocked HTTP); test_nggepnic.py pins LLM tries to 0. API_CHANGES.md s20. Off until captcha_llm_endpoint is set.
+----
+2026-12-11 19:17  admin config: captcha_llm_* / captcha_answer_length / captcha_ocr_* added to ADMIN_CONFIG_KEYS (defaults = code defaults; LLM off) so the console/API can set them. Test in test_captcha_llm.py.
