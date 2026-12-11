@@ -32,3 +32,5 @@
   server/captcha_ocr.py: decode_alnum() can return character frame positions; glyph_boxes() (4x4 noise strip, components >=25 px), fix_case() (per-image alignment, snap, cap top<=7 / small 9.5-11, else keep); read(case_fix=).
   server/app_core.py: solve_captcha_with_ai passes setting captcha_ocr_case_fix (default false).
   Tests: test_captcha_ocr.py CaseFixTests. API_CHANGES.md s18.
+----
+2026-12-11 18:05  captcha OCR: 16 holdout captchas (operator-labelled) added, 42 total; case fix confirmed (holdout 2->3 exact, 11 fixed / 1 broken). Floors 6 exact / 24 ignoring case; case-fix floor 10.

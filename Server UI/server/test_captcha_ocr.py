@@ -60,7 +60,7 @@ class RealCaptchaTests(unittest.TestCase):
 
     def test_reads_portal_captchas(self):
         """Real portal captchas, answers confirmed by the operator (file name = answer).
-        Baseline 2026-12-11 on 26: 4 exact, 16 ignoring capitals; never a non-alphanumeric answer.
+        Baseline 2026-12-11 on 42: 6 exact, 24 ignoring capitals; never a non-alphanumeric answer.
         Raise the floors when the reader improves; never lower them to make a change pass."""
         exact = ignoring_case = 0
         for path in sorted(FIXTURES.glob("nic_*.png")):
@@ -70,8 +70,8 @@ class RealCaptchaTests(unittest.TestCase):
             self.assertRegex(text, r"^[A-Za-z0-9]+$", path.name)
             exact += text == truth
             ignoring_case += text.lower() == truth.lower()
-        self.assertGreaterEqual(exact, 4)
-        self.assertGreaterEqual(ignoring_case, 16)
+        self.assertGreaterEqual(exact, 6)
+        self.assertGreaterEqual(ignoring_case, 24)
         self.assertEqual(captcha_ocr.read((FIXTURES / "nic_62bXz2.png").read_bytes()), "62bXz2")
         # A symbol and a non-Latin character used to win positions here; now letters do.
         self.assertEqual(captcha_ocr.read((FIXTURES / "nic_YTAXEP.png").read_bytes()).lower(), "ytaxep")
@@ -125,7 +125,8 @@ class CaseFixTests(unittest.TestCase):
     """Capital vs small letter by glyph height (setting captcha_ocr_case_fix)."""
 
     def test_on_the_labelled_set(self):
-        # Fitted on these 26 (2026-12-11): 4 -> 7 exact, 14 letters fixed, 1 broken.
+        # Fitted on the first 26, confirmed on 16 fresh ones (2 -> 3 exact, 11 fixed, 1 broken).
+        # All 42: 6 -> 10 exact, 2 broken.
         exact_off = exact_on = broken = 0
         for path in sorted(FIXTURES.glob("nic_*.png")):
             truth = path.stem[4:]
@@ -137,9 +138,9 @@ class CaseFixTests(unittest.TestCase):
             exact_on += on == truth
             if len(off) == len(truth):
                 broken += sum(1 for a, b, c in zip(off, on, truth) if a == c and b != c)
-        self.assertEqual(exact_off, 4)
-        self.assertGreaterEqual(exact_on, 7)
-        self.assertLessEqual(broken, 1)
+        self.assertEqual(exact_off, 6)
+        self.assertGreaterEqual(exact_on, 10)
+        self.assertLessEqual(broken, 2)
 
     def test_examples(self):
         read = lambda name: captcha_ocr.read((FIXTURES / name).read_bytes(), case_fix=True)
