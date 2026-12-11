@@ -27,3 +27,8 @@
   Tests: test_captcha_ocr.py (DecodeTests, 7 labelled real captchas in test_fixtures/captcha). API_CHANGES.md s18.
 ----
 2026-12-11 17:47  captcha OCR test set: 19 more operator-confirmed portal captchas (26 total) in server/test_fixtures/captcha; test floors 4 exact / 16 ignoring case.
+----
+2026-12-11 17:54  captcha OCR: capitals by glyph height (captcha_ocr_case_fix, default off)
+  server/captcha_ocr.py: decode_alnum() can return character frame positions; glyph_boxes() (4x4 noise strip, components >=25 px), fix_case() (per-image alignment, snap, cap top<=7 / small 9.5-11, else keep); read(case_fix=).
+  server/app_core.py: solve_captcha_with_ai passes setting captcha_ocr_case_fix (default false).
+  Tests: test_captcha_ocr.py CaseFixTests. API_CHANGES.md s18.

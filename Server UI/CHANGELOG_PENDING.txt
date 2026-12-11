@@ -34,3 +34,6 @@
 ----
 2026-12-11 17:38
 - On-server captcha OCR can now only produce letters and digits; it reads more real captchas correctly (5 of 7 ignoring capitals, up from 3).
+----
+2026-12-11 17:54
+- Captcha OCR can correct capitals from letter height (setting captcha_ocr_case_fix, off until confirmed on fresh captchas).

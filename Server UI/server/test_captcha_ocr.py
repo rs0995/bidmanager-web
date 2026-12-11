@@ -119,5 +119,40 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(gem.call_count, 2)
 
 
+
+@unittest.skipUnless(captcha_ocr.available(), "ddddocr not installed")
+class CaseFixTests(unittest.TestCase):
+    """Capital vs small letter by glyph height (setting captcha_ocr_case_fix)."""
+
+    def test_on_the_labelled_set(self):
+        # Fitted on these 26 (2026-12-11): 4 -> 7 exact, 14 letters fixed, 1 broken.
+        exact_off = exact_on = broken = 0
+        for path in sorted(FIXTURES.glob("nic_*.png")):
+            truth = path.stem[4:]
+            raw = path.read_bytes()
+            off, on = captcha_ocr.read(raw), captcha_ocr.read(raw, case_fix=True)
+            self.assertRegex(on, r"^[A-Za-z0-9]+$")
+            self.assertEqual(on.lower(), off.lower(), path.name)   # only the case may change
+            exact_off += off == truth
+            exact_on += on == truth
+            if len(off) == len(truth):
+                broken += sum(1 for a, b, c in zip(off, on, truth) if a == c and b != c)
+        self.assertEqual(exact_off, 4)
+        self.assertGreaterEqual(exact_on, 7)
+        self.assertLessEqual(broken, 1)
+
+    def test_examples(self):
+        read = lambda name: captcha_ocr.read((FIXTURES / name).read_bytes(), case_fix=True)
+        self.assertEqual(read("nic_YTAXEP.png"), "YTAXEP")     # x -> X (capital height)
+        self.assertEqual(read("nic_CEyPSy.png"), "CEyPSy")     # s -> S
+        self.assertEqual(read("nic_62bXz2.png"), "62bXz2")     # already right: unchanged
+
+    def test_off_by_default_in_the_solver(self):
+        with mock.patch.object(captcha_ocr, "read", return_value="abc123") as read, \
+                mock.patch.object(core.ScraperBackend, "local_ocr_attempts", return_value=3):
+            core.ScraperBackend.solve_captcha_with_ai(b"img", attempt=1)
+        self.assertEqual(read.call_args.kwargs, {"case_fix": False})
+
+
 if __name__ == "__main__":
     unittest.main()

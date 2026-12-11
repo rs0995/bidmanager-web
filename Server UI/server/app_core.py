@@ -2323,7 +2323,7 @@ class ScraperBackend:
         Callers that pass no ``attempt`` (the old NIC Selenium flow) go straight to the provider."""
         if attempt is not None and int(attempt) <= ScraperBackend.local_ocr_attempts():
             import captcha_ocr
-            text = captcha_ocr.read(image_data)
+            text = captcha_ocr.read(image_data, case_fix=setting_bool("captcha_ocr_case_fix", False))
             if text:
                 log_to_gui(f"CAPTCHA read by on-server OCR (try {int(attempt)}).")
                 return text
