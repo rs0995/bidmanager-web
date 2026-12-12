@@ -391,6 +391,14 @@ def create_routers(require_admin: Callable[..., Any]) -> tuple[APIRouter, APIRou
             o = store.get_instructions(owner).strip()
             if o:
                 parts.append("Standing instructions from the user's organisation (follow these):\n" + o)
+            if screener_store:
+                try:
+                    from .screener_routes import limits_text
+                    q = limits_text(screener_store[0].get_limits(owner))
+                except Exception:
+                    q = ""
+                if q:
+                    parts.append("The user's organisation's qualification (use it when judging eligibility):\n" + q)
             notes = store.list_learnings(owner, org_key_for(employer) if employer else "")
             if notes:
                 parts.append("Things the user taught you earlier (apply them):\n" +

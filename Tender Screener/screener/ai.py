@@ -137,6 +137,27 @@ class AI:
                 continue
         return out
 
+    def criteria(self, lines: list[str], tenders: list[dict]) -> dict[int, tuple[Optional[bool], str]]:
+        """{tender id: (contractor meets what the listing asks: True / False / None = can't tell, reason)}."""
+        rows = [f'{t["id"]}: {t.get("title") or ""} | {t.get("dept_name") or ""} | {t.get("location") or ""} | '
+                f'value {t.get("value_text") or "?"}' for t in tenders]
+        system = ("You check Indian government tender listings against a contractor's qualifications. For each "
+                  "tender answer meets=false only when the listing clearly requires something the contractor "
+                  "does not have (a registration class, licence, certificate, region, experience...). Answer "
+                  "meets=true when it clearly fits, and null when the listing doesn't say. Be literal; don't guess. "
+                  'Answer JSON: {"items": [{"id": <id>, "meets": true|false|null, "reason": "<max 12 words>"}]}.')
+        quals = "\n".join(f"- {line}" for line in lines)
+        data, _name = self.ask_json(system, f"Contractor's qualifications:\n{quals}\n\nTenders:\n" + "\n".join(rows),
+                                    max_tokens=60 * len(tenders) + 200)
+        out: dict[int, tuple[Optional[bool], str]] = {}
+        for it in (data.get("items") if isinstance(data, dict) else data) or []:
+            try:
+                meets = it.get("meets")
+                out[int(it.get("id"))] = (None if meets is None else bool(meets), str(it.get("reason") or "")[:160])
+            except (TypeError, ValueError, AttributeError):
+                continue
+        return out
+
 
 def batches(items: list, size: int) -> list[list]:
     size = max(1, int(size or 50))

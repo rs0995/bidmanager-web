@@ -162,6 +162,23 @@ class Screener:
         limits_by_owner = cfg.get("limits") or {}
         border = float((cfg.get("options") or {}).get("borderline_pct") or 10)
         results = []
+        size = int((cfg.get("options") or {}).get("batch_size") or 50)
+        criteria_cache: dict[str, dict[int, tuple[Optional[bool], str]]] = {}
+
+        def criteria_for(owner: str, lines: list[str], candidates: list[dict]) -> dict:
+            """Qualification check per organisation, shared by its members; {} when no AI answers."""
+            done = criteria_cache.setdefault(owner, {})
+            todo = [t for t in candidates if t["id"] not in done]
+            if todo and ai.available:
+                for chunk in batches(todo, size):
+                    try:
+                        done.update(ai.criteria(lines, chunk))
+                    except AIError:
+                        break
+                    for t in chunk:  # asked and not answered: don't ask again for the next member
+                        done.setdefault(t["id"], (None, ""))
+            return done
+
         for pref in cfg.get("prefs") or []:
             owner = pref.get("owner_key") or ""
             limits = limits_by_owner.get(owner) or {}
@@ -182,6 +199,24 @@ class Screener:
                 elif instructions and res["verdict"] in ("eligible", "borderline"):
                     ask.append(dict(t, value_text=engine.fmt_cr(values[t["id"]])))
                 mine.append(row)
+            lines = [str(x).strip() for x in (limits.get("criteria") or []) if str(x).strip()]
+            if lines:
+                passing = [t for t in tenders if any(r["tender_db_id"] == t["id"] and r["verdict"] in
+                                                     ("eligible", "borderline") for r in mine)]
+                checked = criteria_for(owner, lines, [dict(t, value_text=engine.fmt_cr(values[t["id"]]))
+                                                       for t in passing]) if passing else {}
+                for row in mine:
+                    meets, why = checked.get(row["tender_db_id"], (None, ""))
+                    if row["verdict"] not in ("eligible", "borderline") or meets is None:
+                        continue
+                    if meets:
+                        row["reasons"] = row["reasons"] + ["Criteria met" + (f": {why}" if why else ".")]
+                    else:
+                        row["verdict"] = "not_eligible"
+                        row["reasons"] = ["Criteria: " + (why or "doesn't meet your qualification criteria")] \
+                            + row["reasons"]
+                ask = [t for t in ask if not any(r["tender_db_id"] == t["id"] and r["verdict"] == "not_eligible"
+                                                 for r in mine)]
             if ask and ai.available:
                 decided: dict[int, tuple[bool, str]] = {}
                 for chunk in batches(ask, int((cfg.get("options") or {}).get("batch_size") or 50)):

@@ -432,8 +432,15 @@ The server pushes a reminder before a tender's pre-bid meeting, from the 30 s pu
 
   ```json
   {"turnover": {"avg_5y_cr", "avg_3y_cr", "total_5y_cr", "total_3y_cr"},
-   "works": {"<work_type>": [largest, 2nd, 3rd]}}
+   "works": {"<work_type>": [largest, 2nd, 3rd]},
+   "criteria": ["Class AA registration with PWD", "ISO 9001"]}
   ```
+- **`criteria`** (added 2026-12-12): free-text qualification lines per organisation.
+  - At most 30 lines of 300 characters; blanks and duplicates are dropped.
+  - The screener asks the AI whether each `eligible` / `borderline` listing clearly needs something the organisation lacks. If it does, the verdict becomes `not_eligible` with the reason "Criteria: …"; "can't tell" keeps the verdict.
+  - The Bid Agent gets the whole of Our limits (numbers + criteria) in its prompt for that organisation's chats.
+  - The console edits them in Tender AI → Tenders for you → Qualification criteria (`PUT /admin/bid-agent/screener/orgs/{owner_key}/limits`, with `owner_key` `org:<id>` or `user:<id>`; `GET .../screener/orgs` also returns `owners: [{owner_key, label, kind}]`).
+  - **Apps to-do:** the "Our limits" screen can show and edit `criteria` (a list of lines) through the existing `PUT /client/screener/limits`; keep the other keys when saving.
 - **When it's off:** the console's ON/OFF switch stops screening; the apps then get
   `enabled: false` and hide "Tenders for you".
 

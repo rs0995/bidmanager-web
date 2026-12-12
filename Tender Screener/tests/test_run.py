@@ -116,6 +116,64 @@ class RunTests(unittest.TestCase):
         state = State(os.path.join(self.tmp, "state.json"))
         self.assertEqual(state.data["work_types"]["2"], ["road", "groq"])
 
+    def _criteria_server(self, lines, members=1):
+        srv = FakeServer()
+        srv.cfg["limits"]["org:1"]["criteria"] = lines
+        srv.cfg["prefs"] = [{"user_id": 5 + i, "owner_key": "org:1", "filters": {}, "instructions": "",
+                             "version": 1} for i in range(members)]
+        return srv
+
+    def test_criteria_false_makes_not_eligible(self):
+        calls = []
+
+        def answer(system, user):
+            if "qualifications" in system:
+                calls.append(user)
+                return '{"items": [{"id": 1, "meets": false, "reason": "needs Class AA registration"}]}'
+            return work_type_answer(system, user)
+        srv = self._criteria_server(["Class A registration with PWD"], members=2)
+        Screener(srv, self.state, fake_ai(answer)).tick()
+        by = {}
+        for r in srv.posted[0][1]:
+            by.setdefault(r["tender_db_id"], []).append(r)
+        self.assertEqual([r["verdict"] for r in by[1]], ["not_eligible", "not_eligible"])
+        self.assertEqual(by[1][0]["reasons"][0], "Criteria: needs Class AA registration")
+        self.assertEqual(len(calls), 1)                       # one call shared by both members
+        self.assertIn("Class A registration with PWD", calls[0])
+        self.assertEqual(by[2][0]["verdict"], "value_unknown")  # only eligible/borderline are checked
+
+    def test_criteria_unknown_keeps_verdict_and_met_adds_reason(self):
+        def answer(system, user):
+            if "qualifications" in system:
+                return '{"items": [{"id": 1, "meets": null, "reason": ""}]}'
+            return work_type_answer(system, user)
+        srv = self._criteria_server(["ISO 9001"])
+        Screener(srv, self.state, fake_ai(answer)).tick()
+        r1 = next(r for r in srv.posted[0][1] if r["tender_db_id"] == 1)
+        self.assertEqual(r1["verdict"], "eligible")
+        self.assertFalse(any(x.startswith("Criteria") for x in r1["reasons"]))
+
+        def met(system, user):
+            if "qualifications" in system:
+                return '{"items": [{"id": 1, "meets": true, "reason": "road work in Mumbai"}]}'
+            return work_type_answer(system, user)
+        srv = self._criteria_server(["ISO 9001"])
+        Screener(srv, State(os.path.join(self.tmp, "s2.json")), fake_ai(met)).tick()
+        r1 = next(r for r in srv.posted[0][1] if r["tender_db_id"] == 1)
+        self.assertEqual(r1["verdict"], "eligible")
+        self.assertEqual(r1["reasons"][-1], "Criteria met: road work in Mumbai")
+
+    def test_no_criteria_no_call(self):
+        calls = []
+
+        def answer(system, user):
+            if "qualifications" in system:
+                calls.append(user)
+            return work_type_answer(system, user)
+        srv = self._criteria_server([])
+        Screener(srv, self.state, fake_ai(answer)).tick()
+        self.assertEqual(calls, [])
+
     def test_ai_down_falls_back_to_keywords(self):
         def broken(system, user):
             raise AIError("down", 500)

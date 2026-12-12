@@ -7,3 +7,9 @@
 
 ----
 2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.
+----
+2026-12-12 15:56 Claude session (Mac): Tender AI qualification criteria
+- BidManagerControl.jsx: removed the "API keys: Claude — console.anthropic.com…" paragraph in AI models; new ScreenerOrgCriteria card (Tenders for you tab): per-organisation turnover, largest works, free-text criteria lines.
+- server/bid_agent/screener_routes.py: clean_criteria/clean_limits/limits_text; PUT /admin/bid-agent/screener/orgs/{owner_key}/limits; GET .../orgs returns owners; client limits PUT normalises criteria.
+- server/bid_agent/server_routes.py: training_text adds the organisation qualification for the agent.
+- server/API_CHANGES.md: criteria field + route. New test: server/test_screener_criteria.py. (Tender Screener/screener ai.py+run.py: AI criteria check.)

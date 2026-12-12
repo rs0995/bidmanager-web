@@ -3903,7 +3903,6 @@ function ScreenerProviders({ cfg, setCfg, call, toast }) {
   return (
     <Card>
       <SubHead>Used by the agent and the screener, tried in this order; on a rate limit or error the next one is used, then keywords</SubHead>
-      <p style={{ fontSize: 12, color: c.ink60, marginBottom: 8 }}>API keys: Claude — console.anthropic.com; ChatGPT — platform.openai.com; Google Gemini — aistudio.google.com; Groq — console.groq.com; OpenRouter — openrouter.ai. Add model takes any OpenAI-compatible API (base URL ending in /v1 or similar). Keys are stored on the server and never shown again. Save first, then Test (it uses the saved settings).</p>
       <div style={{ overflowX: 'auto' }}>
         <table className="w-full" style={{ borderCollapse: 'collapse', minWidth: 960 }}>
           <thead><tr><th style={th}>On</th><th style={th}>Provider</th><th style={th}>Base URL</th><th style={th}>Model</th><th style={th}>API key</th><th style={th}>Order</th><th style={th}>Test</th><th style={th} /></tr></thead>
@@ -4284,6 +4283,93 @@ function ScreenerKeywords({ call, toast }) {
         </div>
       ))}
       <Btn variant="primary" icon={Check} onClick={save}>Save keywords</Btn>
+    </Card>
+  );
+}
+
+function ScreenerOrgCriteria({ call, toast, workTypes }) {
+  const [data, setData] = useState(null);
+  const [owner, setOwner] = useState('');
+  const [form, setForm] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const TURNOVER = [['avg_5y_cr', 'Average, 5 years'], ['avg_3y_cr', 'Average, 3 years'], ['total_5y_cr', 'Total, 5 years'], ['total_3y_cr', 'Total, 3 years']];
+  const wts = (workTypes && workTypes.length ? workTypes : Object.keys(WT_LABEL)).filter((w) => w !== 'other');
+  const formFor = (lim) => {
+    const l = lim || {};
+    return {
+      turnover: Object.fromEntries(TURNOVER.map(([k]) => [k, l.turnover?.[k] ?? ''])),
+      works: Object.fromEntries(wts.map((w) => [w, [0, 1, 2].map((i) => l.works?.[w]?.[i] ?? '')])),
+      criteria: (l.criteria && l.criteria.length ? l.criteria : ['']).slice(),
+    };
+  };
+  const load = useCallback((keep) => call('/orgs').then((r) => {
+    setData(r);
+    const first = keep || (r.owners || [])[0]?.owner_key || '';
+    setOwner(first);
+    setForm(formFor((r.limits || {})[first]));
+  }).catch((e) => { toast(e.message); setData({ owners: [], limits: {} }); }), [call, toast]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [load]);
+  if (!data || !form) return <Card>Loading…</Card>;
+  const owners = data.owners || [];
+  if (!owners.length) return <Card><Empty icon={Users} title="No organisations or users yet." /></Card>;
+  const pick = (k) => { setOwner(k); setForm(formFor((data.limits || {})[k])); };
+  const num = { width: 90, fontFamily: mono, fontSize: 12.5, padding: '4px 6px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, outline: 'none' };
+  const setT = (k, v) => setForm((f) => ({ ...f, turnover: { ...f.turnover, [k]: v } }));
+  const setW = (w, i, v) => setForm((f) => ({ ...f, works: { ...f.works, [w]: f.works[w].map((x, j) => (j === i ? v : x)) } }));
+  const setC = (i, v) => setForm((f) => ({ ...f, criteria: f.criteria.map((x, j) => (j === i ? v : x)) }));
+  const save = async () => {
+    setSaving(true);
+    try {
+      const body = {
+        ...((data.limits || {})[owner] || {}),
+        turnover: form.turnover,
+        works: Object.fromEntries(Object.entries(form.works).map(([w, v]) => [w, v.filter((x) => x !== '')])),
+        criteria: form.criteria.map((x) => x.trim()).filter(Boolean),
+      };
+      await call(`/orgs/${encodeURIComponent(owner)}/limits`, { method: 'PUT', body });
+      toast('Saved; tenders will be re-screened');
+      await load(owner);
+    } catch (e) { toast(e.message); } finally { setSaving(false); }
+  };
+  const label = { fontSize: 12.5, color: c.ink };
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <span style={label}>Organisation</span>
+        <Select w={280} value={owner} onChange={pick} options={owners.map((o) => ({ value: o.owner_key, label: o.kind === 'user' ? `${o.label} (individual)` : o.label }))} />
+      </div>
+      <SubHead>Turnover (₹ Cr)</SubHead>
+      <div className="flex flex-wrap gap-4 mb-3">
+        {TURNOVER.map(([k, l]) => (
+          <label key={k} className="flex items-center gap-2"><span style={label}>{l}</span>
+            <input type="number" min="0" step="any" value={form.turnover[k]} onChange={(e) => setT(k, e.target.value)} style={num} />
+          </label>
+        ))}
+      </div>
+      <SubHead>Largest completed works (₹ Cr)</SubHead>
+      <table className="mb-3" style={{ borderCollapse: 'collapse' }}>
+        <thead><tr>{['Work type', 'Largest', '2nd', '3rd'].map((h) => <th key={h} style={{ fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '4px 8px 4px 0' }}>{h}</th>)}</tr></thead>
+        <tbody>
+          {wts.map((w) => (
+            <tr key={w}>
+              <td style={{ ...label, padding: '3px 12px 3px 0' }}>{WT_LABEL[w] || w}</td>
+              {[0, 1, 2].map((i) => <td key={i} style={{ padding: '3px 8px 3px 0' }}><input type="number" min="0" step="any" value={form.works[w][i]} onChange={(e) => setW(w, i, e.target.value)} style={num} /></td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <SubHead>Other qualification criteria</SubHead>
+      {form.criteria.map((line, i) => (
+        <div key={i} className="flex items-center gap-2 mb-2">
+          <input value={line} maxLength={300} onChange={(e) => setC(i, e.target.value)} placeholder="e.g. Class AA registration with PWD Maharashtra"
+            style={{ flex: 1, fontSize: 12.5, padding: '5px 8px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, outline: 'none' }} />
+          <Btn size="sm" icon={X} onClick={() => setForm((f) => ({ ...f, criteria: f.criteria.length > 1 ? f.criteria.filter((_, j) => j !== i) : [''] }))}>Remove</Btn>
+        </div>
+      ))}
+      <div className="flex flex-wrap gap-2 mt-2">
+        <Btn size="sm" icon={Plus} disabled={form.criteria.length >= 30} onClick={() => setForm((f) => ({ ...f, criteria: [...f.criteria, ''] }))}>Add line</Btn>
+        <Btn variant="primary" icon={Check} busy={saving} onClick={save}>Save criteria</Btn>
+      </div>
     </Card>
   );
 }
@@ -4710,6 +4796,8 @@ function TenderAIPanel({ toast, base, adminKey }) {
 
       {tab === 'foryou' && (
         <>
+          <TaiHead title="Qualification criteria" note="Per organisation; the screener and the agent use these" />
+          {screenerGate(<ScreenerOrgCriteria call={s.call} toast={toast} workTypes={sc?.work_types} />)}
           <TaiHead title="Tenders for you" note="Latest screening verdicts; ask the agent about any of them" />
           {screenerGate(<ScreenerRecent call={s.call} onAsk={a.state.config?.default_chat_model ? askAgent : undefined} />)}
         </>

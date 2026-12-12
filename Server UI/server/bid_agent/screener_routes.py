@@ -268,6 +268,73 @@ def _hint(key: str) -> str:
     return (key[:4] + "…" + key[-4:]) if len(key or "") > 10 else ("set" if key else "")
 
 
+OWNER_KEY_RE = re.compile(r"^(org|user):\d+$")
+CRITERIA_MAX_LINES = 30
+CRITERIA_MAX_CHARS = 300
+
+
+def clean_criteria(lines: Any) -> list[str]:
+    """Free-text qualification lines: trimmed, blanks dropped, at most 30 of 300 characters."""
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    out = []
+    for line in lines or []:
+        text = " ".join(str(line or "").split())[:CRITERIA_MAX_CHARS]
+        if text and text not in out:
+            out.append(text)
+    return out[:CRITERIA_MAX_LINES]
+
+
+def _num_or_none(v: Any) -> Optional[float]:
+    if v in (None, ""):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"Not a number: {v!r}")
+    if f < 0 or f != f:
+        raise HTTPException(400, "Amounts can't be negative.")
+    return round(f, 4)
+
+
+def clean_limits(body: Any) -> dict:
+    """Our limits as saved by the console: turnover (Rs Cr), the three largest works per work type,
+    and the free-text criteria lines. Unknown keys are kept as they are (the apps may add more)."""
+    body = dict(body or {})
+    turnover = body.get("turnover") if isinstance(body.get("turnover"), dict) else {}
+    body["turnover"] = {k: _num_or_none(turnover.get(k)) for k in ("avg_5y_cr", "avg_3y_cr", "total_5y_cr", "total_3y_cr")
+                        if _num_or_none(turnover.get(k)) is not None}
+    works = body.get("works") if isinstance(body.get("works"), dict) else {}
+    body["works"] = {}
+    for wt, vals in works.items():
+        if wt not in WORK_TYPES:
+            continue
+        nums = [n for n in (_num_or_none(v) for v in (vals or [])[:3]) if n is not None]
+        if nums:
+            body["works"][wt] = sorted(nums, reverse=True)
+    body["criteria"] = clean_criteria(body.get("criteria"))
+    return body
+
+
+def limits_text(limits: dict) -> str:
+    """Our limits in plain lines for the Bid Agent's prompt ("" when nothing is entered)."""
+    limits = limits or {}
+    lines = []
+    names = {"avg_5y_cr": "Average turnover, last 5 years", "avg_3y_cr": "Average turnover, last 3 years",
+             "total_5y_cr": "Total turnover, last 5 years", "total_3y_cr": "Total turnover, last 3 years"}
+    for k, label in names.items():
+        v = (limits.get("turnover") or {}).get(k)
+        if v not in (None, ""):
+            lines.append(f"- {label}: Rs {v} Cr")
+    for wt, vals in (limits.get("works") or {}).items():
+        vals = [v for v in (vals or []) if v not in (None, "", 0)]
+        if vals:
+            lines.append(f"- Largest completed {wt.replace('_', ' ')} works: " + ", ".join(f"Rs {v} Cr" for v in vals))
+    for c in clean_criteria(limits.get("criteria")):
+        lines.append(f"- {c}")
+    return "\n".join(lines)
+
+
 def register(client, admin, *, core, client_api, bid_store, connect, setting, make_llm, materialize, account,
              owner_of) -> ScreenerStore:
     st = ScreenerStore(connect)
@@ -600,7 +667,10 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                                              "message": "Only your organisation's admins can change these limits."})
         if len(json.dumps(body or {})) > 20000:
             raise HTTPException(413, "Too large.")
-        st.set_limits(owner_of(user_id), body or {}, user_id)
+        data = dict(body or {})
+        if "criteria" in data:
+            data["criteria"] = clean_criteria(data.get("criteria"))
+        st.set_limits(owner_of(user_id), data, user_id)
         raise_flag("rescreen")
         return screener_limits(user_id)
 
@@ -1012,10 +1082,45 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                                      "gold": gold_val, "source": (source or "manual")[:40], "model": ""})
         return st.get_library(eid) or {}
 
+    def owner_list(limits: dict) -> list[dict]:
+        """Organisations, then individual users (not in an organisation), for the console's picker."""
+        import org_access
+
+        out = []
+        try:
+            with client_api._get_db() as conn:
+                for o in org_access.list_orgs(conn):
+                    out.append({"owner_key": f"org:{o['id']}", "label": o["name"] or f"Organisation {o['id']}",
+                                "kind": "organisation"})
+                rows = conn.execute(
+                    "SELECT u.id, u.display_name, u.email FROM client_users u "
+                    "WHERE u.status='active' AND NOT EXISTS (SELECT 1 FROM client_org_members m WHERE m.user_id=u.id) "
+                    "ORDER BY LOWER(u.email), u.id").fetchall()
+                for r in rows:
+                    out.append({"owner_key": f"user:{int(r[0])}", "label": str(r[1] or "").strip() or str(r[2] or ""),
+                                "kind": "user"})
+        except Exception as e:  # the picker still shows owners that already have limits
+            print(f"[screener] owner list failed: {e}")
+        known = {o["owner_key"] for o in out}
+        out += [{"owner_key": k, "label": k, "kind": "other"} for k in sorted(limits) if k not in known]
+        return out
+
     @admin.get(base + "/orgs")
     def admin_orgs() -> dict:
         overrides = [r for r in st.list_rules(scope=None) if r["scope"] != "global"]
-        return {"limits": st.all_limits(), "overrides": overrides}
+        limits = st.all_limits()
+        return {"limits": limits, "overrides": overrides, "owners": owner_list(limits)}
+
+    @admin.put(base + "/orgs/{owner_key}/limits")
+    def admin_org_limits_save(owner_key: str, body: dict) -> dict:
+        if not OWNER_KEY_RE.match(owner_key or ""):
+            raise HTTPException(400, "owner_key must look like org:<id> or user:<id>.")
+        if len(json.dumps(body or {})) > 20000:
+            raise HTTPException(413, "Too large.")
+        data = clean_limits(body)
+        st.set_limits(owner_key, data, None)
+        raise_flag("rescreen")
+        return {"owner_key": owner_key, "limits": st.get_limits(owner_key)}
 
     @admin.get(base + "/stats")
     def admin_stats() -> dict:
