@@ -103,12 +103,18 @@ class AI:
         raise AIError(last)
 
     # ------------------------------------------------------------ tasks
-    def work_types(self, tenders: list[dict]) -> tuple[dict[int, str], str]:
-        """{tender id: work type} for a batch of listings."""
+    def work_types(self, tenders: list[dict], allowed: Optional[list] = None,
+                   labels: Optional[dict] = None) -> tuple[dict[int, str], str]:
+        """{tender id: work type} for a batch of listings. ``allowed`` / ``labels`` come from the
+        server and include the work types added in the console ({"tunnels": "Tunnels"})."""
+        types = list(allowed or WORK_TYPES)
+        labels = labels or {}
+        named = ", ".join(f"{w} ({labels[w]})" if labels.get(w) and labels[w].lower() != w.replace("_", " ")
+                          else w for w in types)
         lines = [f'{t["id"]}: {t.get("title") or ""} | {(t.get("work_description") or "")[:200]} | '
                  f'{t.get("dept_name") or ""}' for t in tenders]
         system = ("You label Indian government civil/infrastructure tenders by the main type of work. "
-                  f"Allowed types: {', '.join(WORK_TYPES)}. Use 'other' for supplies, services, consultancy "
+                  f"Allowed types: {named}. Answer with the type key before any brackets. Use 'other' for supplies, services, consultancy "
                   'and anything unclear. Answer JSON: {"items": [{"id": <id>, "type": "<type>"}]}.')
         data, name = self.ask_json(system, "\n".join(lines), max_tokens=60 * len(tenders) + 200)
         out = {}
@@ -117,7 +123,7 @@ class AI:
                 tid, wt = int(it.get("id")), str(it.get("type") or "").strip().lower()
             except (TypeError, ValueError, AttributeError):
                 continue
-            out[tid] = wt if wt in WORK_TYPES else "other"
+            out[tid] = wt if wt in types else "other"
         return out, name
 
     def interests(self, instructions: str, tenders: list[dict]) -> dict[int, tuple[bool, str]]:

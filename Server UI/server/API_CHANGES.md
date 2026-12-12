@@ -633,3 +633,10 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - Client.captcha_image now rejects non-200 responses and verifies/decodes image bytes before any solver/manual prompt; malformed HTTP 200 bodies also fail clearly. Existing job failure/retry handling applies. This prevents blank manual prompts but does not remove Eprocure's upstream refusal.
 - Explicit log announces transition to OCR. Regression tests verify Gemma rejection -> OCR success without manual, and manual only after Gemma and OCR fail (cloud provider set to manual in those tests).
 - Validation: 75 tests plus 9 subtests passed across test_captcha_pipeline, test_captcha_llm, test_captcha_ocr and test_nggepnic. No production code deployment or settings change.
+
+## 21. Tender Screener: work types added from the console (LIVE since 2026-12-12)
+- The work-type list is no longer fixed. Built-ins stay, and the operator can add types (e.g. "Tunnels") in Tender AI → Tenders for you → Qualification criteria → "Add work type".
+- `POST /admin/bid-agent/screener/work-types {label}` stores `{key, label}` (key = slug, e.g. `tunnels`). It returns 409 for a duplicate, including plural/singular forms of an existing type. The type's name and its singular form become its keywords, matched before the built-in words. The AI work-type prompt in the screener service lists it, and open tenders are re-screened.
+- `DELETE /admin/bid-agent/screener/work-types/{key}` removes an added type and its keywords. Built-ins can't be removed (400).
+- Every response that carries `work_types` now lists the added keys before `"other"`, and adds `work_type_labels: {key: label}` for them. This covers the admin config, `/keywords`, `/client/screener/status`, `/client/screener/limits`, `/client/screener/prefs` and the service config.
+- **Apps (Bidwise, Client UI):** show `work_type_labels[key]` for keys you don't have a label for, instead of the raw key.

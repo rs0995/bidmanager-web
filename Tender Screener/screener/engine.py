@@ -85,13 +85,16 @@ def fmt_cr(v: Optional[float]) -> str:
 
 
 # -------------------------------------------------------------- work type
-def keyword_work_type(text: str, keywords: Optional[dict] = None) -> Optional[str]:
-    """First work type whose keyword appears (as a word) in the text; None if none does."""
+def keyword_work_type(text: str, keywords: Optional[dict] = None,
+                      allowed: Optional[list] = None) -> Optional[str]:
+    """First work type whose keyword appears (as a word) in the text; None if none does.
+    ``allowed`` is the server's list (built-ins plus types added in the console)."""
     t = f" {(text or '').lower()} "
+    ok = allowed or WORK_TYPES
     for wt, words in (keywords or DEFAULT_KEYWORDS).items():
         for w in words:
             if re.search(r"(?<![a-z])" + re.escape(str(w).lower()) + r"(?![a-z])", t):
-                return wt if wt in WORK_TYPES else "other"
+                return wt if wt in ok else "other"
     return None
 
 

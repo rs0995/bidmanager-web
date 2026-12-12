@@ -3775,6 +3775,9 @@ function BidAgentConsoleChat({ base, adminKey, toast, initialTenderId = 0, initi
    picks tenders per user. This tab switches it on/off, sets its free AI providers,
    and builds the rulebook from training tenders the operator chooses. */
 const WT_LABEL = { building: 'Buildings', road: 'Roads', bridge: 'Bridges', metro: 'Metro', water_supply: 'Water supply', drainage: 'Drainage', electrical: 'Electrical', mechanical: 'Mechanical', marine: 'Marine', railway: 'Railway', other: 'Other' };
+// Work types added in the console come from the server (work_type_labels) and are merged into WT_LABEL.
+const BUILTIN_WT = new Set(Object.keys(WT_LABEL));
+const mergeWtLabels = (r) => { if (r && r.work_type_labels) Object.assign(WT_LABEL, r.work_type_labels); return r; };
 const tiersText = (r) => ((r?.similar?.tiers) || []).map((t) => `${t.count}×${t.pct}%`).join(' / ') || '—';
 const turnoverText = (r) => {
   const t = r?.turnover || {};
@@ -3807,6 +3810,7 @@ function useScreener(base, adminKey, toast, poll) {
     setErr('');
     try {
       const [c, s] = await Promise.all([call(''), call('/stats')]);
+      mergeWtLabels(c);
       setCfg(c); setStats(s); setMissing(false);
     } catch (e) {
       const msg = String(e?.message || e);
@@ -4268,7 +4272,7 @@ function ScreenerLibrary({ call, toast }) {
 
 function ScreenerKeywords({ call, toast }) {
   const [kw, setKw] = useState(null);
-  useEffect(() => { call('/keywords').then((r) => setKw(Object.fromEntries((r.work_types || []).map((w) => [w, (r.keywords[w] || []).join(', ')])))).catch((e) => toast(e.message)); }, [call, toast]);
+  useEffect(() => { call('/keywords').then(mergeWtLabels).then((r) => setKw(Object.fromEntries((r.work_types || []).map((w) => [w, (r.keywords[w] || []).join(', ')])))).catch((e) => toast(e.message)); }, [call, toast]);
   if (!kw) return <Card>Loading…</Card>;
   const save = async () => {
     try { await call('/keywords', { method: 'PUT', body: { keywords: Object.fromEntries(Object.entries(kw).map(([k, v]) => [k, v.split(',').map((x) => x.trim()).filter(Boolean)])) } }); toast('Keywords saved; open tenders will be re-screened'); } catch (e) { toast(e.message); }
@@ -4287,8 +4291,10 @@ function ScreenerKeywords({ call, toast }) {
   );
 }
 
-function ScreenerOrgCriteria({ call, toast, workTypes }) {
+function ScreenerOrgCriteria({ call, toast, workTypes, onTypesChanged }) {
   const [data, setData] = useState(null);
+  const [newType, setNewType] = useState('');
+  const [typeBusy, setTypeBusy] = useState('');
   const [owner, setOwner] = useState('');
   const [form, setForm] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -4315,7 +4321,30 @@ function ScreenerOrgCriteria({ call, toast, workTypes }) {
   const pick = (k) => { setOwner(k); setForm(formFor((data.limits || {})[k])); };
   const num = { width: 90, fontFamily: mono, fontSize: 12.5, padding: '4px 6px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, outline: 'none' };
   const setT = (k, v) => setForm((f) => ({ ...f, turnover: { ...f.turnover, [k]: v } }));
-  const setW = (w, i, v) => setForm((f) => ({ ...f, works: { ...f.works, [w]: f.works[w].map((x, j) => (j === i ? v : x)) } }));
+  const setW = (w, i, v) => setForm((f) => ({ ...f, works: { ...f.works, [w]: (f.works[w] || ['', '', '']).map((x, j) => (j === i ? v : x)) } }));
+  // A new work type is registered on the server: its name becomes a keyword and the AI is told
+  // about it, so listings can be sorted into it. Only added types can be removed again.
+  const addType = async () => {
+    const label = newType.trim();
+    if (!label) return;
+    setTypeBusy('add');
+    try {
+      mergeWtLabels(await call('/work-types', { method: 'POST', body: { label } }));
+      setNewType('');
+      toast(`"${label}" added; its name is now a keyword (edit more under Keywords) and open tenders will be re-screened`);
+      if (onTypesChanged) await onTypesChanged();
+    } catch (e) { toast(e.message); } finally { setTypeBusy(''); }
+  };
+  const removeType = async (w) => {
+    if (!window.confirm(`Remove the work type "${WT_LABEL[w] || w}"? Its keywords go too, and tenders sorted into it are re-screened.`)) return;
+    setTypeBusy(w);
+    try {
+      await call(`/work-types/${encodeURIComponent(w)}`, { method: 'DELETE' });
+      setForm((f) => { const works = { ...f.works }; delete works[w]; return { ...f, works }; });
+      toast('Work type removed');
+      if (onTypesChanged) await onTypesChanged();
+    } catch (e) { toast(e.message); } finally { setTypeBusy(''); }
+  };
   const setC = (i, v) => setForm((f) => ({ ...f, criteria: f.criteria.map((x, j) => (j === i ? v : x)) }));
   const save = async () => {
     setSaving(true);
@@ -4323,7 +4352,7 @@ function ScreenerOrgCriteria({ call, toast, workTypes }) {
       const body = {
         ...((data.limits || {})[owner] || {}),
         turnover: form.turnover,
-        works: Object.fromEntries(Object.entries(form.works).map(([w, v]) => [w, v.filter((x) => x !== '')])),
+        works: Object.fromEntries(Object.entries(form.works).filter(([w]) => wts.includes(w)).map(([w, v]) => [w, v.filter((x) => x !== '')])),
         criteria: form.criteria.map((x) => x.trim()).filter(Boolean),
       };
       await call(`/orgs/${encodeURIComponent(owner)}/limits`, { method: 'PUT', body });
@@ -4348,14 +4377,24 @@ function ScreenerOrgCriteria({ call, toast, workTypes }) {
       </div>
       <SubHead>Largest completed works (₹ Cr)</SubHead>
       <table className="mb-3" style={{ borderCollapse: 'collapse' }}>
-        <thead><tr>{['Work type', 'Largest', '2nd', '3rd'].map((h) => <th key={h} style={{ fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '4px 8px 4px 0' }}>{h}</th>)}</tr></thead>
+        <thead><tr>{['Work type', 'Largest', '2nd', '3rd', ''].map((h) => <th key={h || 'x'} style={{ fontFamily: mono, fontSize: 10.5, letterSpacing: '0.09em', color: c.ink60, textTransform: 'uppercase', textAlign: 'left', padding: '4px 8px 4px 0' }}>{h}</th>)}</tr></thead>
         <tbody>
           {wts.map((w) => (
             <tr key={w}>
               <td style={{ ...label, padding: '3px 12px 3px 0' }}>{WT_LABEL[w] || w}</td>
-              {[0, 1, 2].map((i) => <td key={i} style={{ padding: '3px 8px 3px 0' }}><input type="number" min="0" step="any" value={form.works[w][i]} onChange={(e) => setW(w, i, e.target.value)} style={num} /></td>)}
+              {[0, 1, 2].map((i) => <td key={i} style={{ padding: '3px 8px 3px 0' }}><input type="number" min="0" step="any" value={form.works[w]?.[i] ?? ''} onChange={(e) => setW(w, i, e.target.value)} style={num} /></td>)}
+              <td style={{ padding: '3px 0' }}>{!BUILTIN_WT.has(w) && <Btn size="sm" icon={X} busy={typeBusy === w} onClick={() => removeType(w)}>Remove</Btn>}</td>
             </tr>
           ))}
+          <tr>
+            <td colSpan={5} style={{ padding: '6px 0 0' }}>
+              <div className="flex items-center gap-2">
+                <input value={newType} maxLength={40} onChange={(e) => setNewType(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') addType(); }} placeholder="New work type, e.g. Tunnels"
+                  style={{ width: 220, fontSize: 12.5, padding: '4px 8px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, outline: 'none' }} />
+                <Btn size="sm" icon={Plus} busy={typeBusy === 'add'} disabled={!newType.trim()} onClick={addType}>Add work type</Btn>
+              </div>
+            </td>
+          </tr>
         </tbody>
       </table>
       <SubHead>Other qualification criteria</SubHead>
@@ -4363,7 +4402,7 @@ function ScreenerOrgCriteria({ call, toast, workTypes }) {
         <div key={i} className="flex items-center gap-2 mb-2">
           <input value={line} maxLength={300} onChange={(e) => setC(i, e.target.value)} placeholder="e.g. Class AA registration with PWD Maharashtra"
             style={{ flex: 1, fontSize: 12.5, padding: '5px 8px', border: `1px solid ${c.rule}`, background: c.card, color: c.ink, outline: 'none' }} />
-          <Btn size="sm" icon={X} onClick={() => setForm((f) => ({ ...f, criteria: f.criteria.length > 1 ? f.criteria.filter((_, j) => j !== i) : [''] }))}>Remove</Btn>
+          {line.trim() && <Btn size="sm" icon={X} onClick={() => setForm((f) => ({ ...f, criteria: f.criteria.length > 1 ? f.criteria.filter((_, j) => j !== i) : [''] }))}>Remove</Btn>}
         </div>
       ))}
       <div className="flex flex-wrap gap-2 mt-2">
@@ -4797,7 +4836,7 @@ function TenderAIPanel({ toast, base, adminKey }) {
       {tab === 'foryou' && (
         <>
           <TaiHead title="Qualification criteria" note="Per organisation; the screener and the agent use these" />
-          {screenerGate(<ScreenerOrgCriteria call={s.call} toast={toast} workTypes={sc?.work_types} />)}
+          {screenerGate(<ScreenerOrgCriteria call={s.call} toast={toast} workTypes={sc?.work_types} onTypesChanged={s.load} />)}
           <TaiHead title="Tenders for you" note="Latest screening verdicts; ask the agent about any of them" />
           {screenerGate(<ScreenerRecent call={s.call} onAsk={a.state.config?.default_chat_model ? askAgent : undefined} />)}
         </>

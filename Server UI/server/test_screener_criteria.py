@@ -98,6 +98,39 @@ class AdminRouteTests(unittest.TestCase):
         self.assertEqual([(o["owner_key"], o["label"]) for o in owners],
                          [("org:9", "Acme Infra"), ("user:1", "solo@test.com")])
 
+    def test_add_and_remove_work_type(self):
+        base = "/admin/bid-agent/screener"
+        r = self.http.post(base + "/work-types", json={"label": "Tunnels"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["added"], "tunnels")
+        self.assertEqual(body["work_types"][-2:], ["tunnels", "other"])
+        self.assertEqual(body["work_type_labels"], {"tunnels": "Tunnels"})
+        # registered as keywords, matched before the broad built-in words
+        self.assertEqual(list(body["keywords"])[0], "tunnels")
+        self.assertEqual(body["keywords"]["tunnels"], ["tunnels", "tunnel"])
+        self.assertEqual(screener_routes.guess_work_type("Construction of tunnel at Thane", body["keywords"]),
+                         "tunnels")
+        # duplicates of built-in or added types are refused, plural or not
+        self.assertEqual(self.http.post(base + "/work-types", json={"label": "Roads"}).status_code, 409)
+        self.assertEqual(self.http.post(base + "/work-types", json={"label": "tunnel"}).status_code, 409)
+        self.assertEqual(self.http.post(base + "/work-types", json={"label": "  "}).status_code, 400)
+        # limits for it are kept; it reaches the config the service reads
+        r = self.http.put(base + "/orgs/org:9/limits", json={"works": {"tunnels": [120]}})
+        self.assertEqual(r.json()["limits"]["works"], {"tunnels": [120.0]})
+        self.assertIn("tunnels", self.http.get(base).json()["work_types"])
+        # a keywords save keeps added types first
+        kw = self.http.get(base + "/keywords").json()["keywords"]
+        r = self.http.put(base + "/keywords", json={"keywords": {k: kw[k] for k in reversed(list(kw))}})
+        self.assertEqual(list(r.json()["keywords"])[0], "tunnels")
+        # built-ins can't be removed; added ones can, with their keywords
+        self.assertEqual(self.http.delete(base + "/work-types/road").status_code, 400)
+        self.assertEqual(self.http.delete(base + "/work-types/nope").status_code, 404)
+        r = self.http.delete(base + "/work-types/tunnels")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("tunnels", r.json()["work_types"])
+        self.assertNotIn("tunnels", r.json()["keywords"])
+
     def test_bad_owner_key(self):
         r = self.http.put("/admin/bid-agent/screener/orgs/admin/limits", json={})
         self.assertEqual(r.status_code, 400)

@@ -13,3 +13,9 @@
 - server/bid_agent/screener_routes.py: clean_criteria/clean_limits/limits_text; PUT /admin/bid-agent/screener/orgs/{owner_key}/limits; GET .../orgs returns owners; client limits PUT normalises criteria.
 - server/bid_agent/server_routes.py: training_text adds the organisation qualification for the agent.
 - server/API_CHANGES.md: criteria field + route. New test: server/test_screener_criteria.py. (Tender Screener/screener ai.py+run.py: AI criteria check.)
+
+----
+18:32  Tender Screener: work types can be added/removed from the console (Qualification criteria -> Add work type); the name becomes a keyword and the AI is told. POST/DELETE /admin/bid-agent/screener/work-types; screener service uses the server list. Criteria "Remove" only shows on lines with text. Files: server/bid_agent/screener_routes.py (+ bid_agent_server mirror synced, incl. earlier 9956fcb drift), Tender Screener/screener/{engine,ai,run}.py, BidManagerControl.jsx, server/test_screener_criteria.py, Tender Screener tests, API_CHANGES §21. Not deployed.
+
+----
+18:34  Deployed the work-types change from the Mac mini (deploy-backend.sh, full rebuild); VM matched HEAD beforehand; /keywords serves work_type_labels; screener service restarted OK.

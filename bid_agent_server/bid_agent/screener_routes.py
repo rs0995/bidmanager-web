@@ -44,6 +44,8 @@ S_BUILDER = "screener_builder"
 S_FLAGS = "screener_flags"
 S_KEY_HASH = "screener_key_hash"
 S_HEARTBEAT = "screener_heartbeat"
+S_WORK_TYPES = "screener_custom_work_types"  # [{"key", "label"}] added from the console
+CUSTOM_TYPES_MAX = 30
 
 DEFAULT_OPTIONS = {"batch_size": 50, "rpm": 20, "borderline_pct": 10}
 DEFAULT_BUILDER = {"enabled": False, "reader": "list", "monthly_cap": 100}
@@ -268,6 +270,88 @@ def _hint(key: str) -> str:
     return (key[:4] + "…" + key[-4:]) if len(key or "") > 10 else ("set" if key else "")
 
 
+OWNER_KEY_RE = re.compile(r"^(org|user):\d+$")
+CRITERIA_MAX_LINES = 30
+CRITERIA_MAX_CHARS = 300
+
+
+def clean_criteria(lines: Any) -> list[str]:
+    """Free-text qualification lines: trimmed, blanks dropped, at most 30 of 300 characters."""
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    out = []
+    for line in lines or []:
+        text = " ".join(str(line or "").split())[:CRITERIA_MAX_CHARS]
+        if text and text not in out:
+            out.append(text)
+    return out[:CRITERIA_MAX_LINES]
+
+
+def _num_or_none(v: Any) -> Optional[float]:
+    if v in (None, ""):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"Not a number: {v!r}")
+    if f < 0 or f != f:
+        raise HTTPException(400, "Amounts can't be negative.")
+    return round(f, 4)
+
+
+def slug_work_type(label: str) -> str:
+    """"Tunnels & Shafts" -> "tunnels_shafts" (the stored key of a custom work type)."""
+    return re.sub(r"[^a-z0-9]+", "_", (label or "").lower()).strip("_")[:40]
+
+
+def work_type_words(label: str) -> list[str]:
+    """Starting keywords for a new work type: its name, plus the singular when it ends in "s"."""
+    name = " ".join((label or "").lower().split())
+    words = [name] if name else []
+    if len(name) > 3 and name.endswith("s") and not name.endswith("ss"):
+        words.append(name[:-1])
+    return words
+
+
+def clean_limits(body: Any, allowed: Optional[list] = None) -> dict:
+    """Our limits as saved by the console: turnover (Rs Cr), the three largest works per work type,
+    and the free-text criteria lines. Unknown keys are kept as they are (the apps may add more)."""
+    allowed = allowed or WORK_TYPES
+    body = dict(body or {})
+    turnover = body.get("turnover") if isinstance(body.get("turnover"), dict) else {}
+    body["turnover"] = {k: _num_or_none(turnover.get(k)) for k in ("avg_5y_cr", "avg_3y_cr", "total_5y_cr", "total_3y_cr")
+                        if _num_or_none(turnover.get(k)) is not None}
+    works = body.get("works") if isinstance(body.get("works"), dict) else {}
+    body["works"] = {}
+    for wt, vals in works.items():
+        if wt not in allowed:
+            continue
+        nums = [n for n in (_num_or_none(v) for v in (vals or [])[:3]) if n is not None]
+        if nums:
+            body["works"][wt] = sorted(nums, reverse=True)
+    body["criteria"] = clean_criteria(body.get("criteria"))
+    return body
+
+
+def limits_text(limits: dict) -> str:
+    """Our limits in plain lines for the Bid Agent's prompt ("" when nothing is entered)."""
+    limits = limits or {}
+    lines = []
+    names = {"avg_5y_cr": "Average turnover, last 5 years", "avg_3y_cr": "Average turnover, last 3 years",
+             "total_5y_cr": "Total turnover, last 5 years", "total_3y_cr": "Total turnover, last 3 years"}
+    for k, label in names.items():
+        v = (limits.get("turnover") or {}).get(k)
+        if v not in (None, ""):
+            lines.append(f"- {label}: Rs {v} Cr")
+    for wt, vals in (limits.get("works") or {}).items():
+        vals = [v for v in (vals or []) if v not in (None, "", 0)]
+        if vals:
+            lines.append(f"- Largest completed {wt.replace('_', ' ')} works: " + ", ".join(f"Rs {v} Cr" for v in vals))
+    for c in clean_criteria(limits.get("criteria")):
+        lines.append(f"- {c}")
+    return "\n".join(lines)
+
+
 def register(client, admin, *, core, client_api, bid_store, connect, setting, make_llm, materialize, account,
              owner_of) -> ScreenerStore:
     st = ScreenerStore(connect)
@@ -302,6 +386,24 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
 
     def keywords() -> dict:
         return _json_setting(setting, S_KEYWORDS, DEFAULT_KEYWORDS)
+
+    def custom_types() -> list[dict]:
+        rows = _json_setting(setting, S_WORK_TYPES, [])
+        return [r for r in (rows if isinstance(rows, list) else [])
+                if isinstance(r, dict) and r.get("key") and r["key"] not in WORK_TYPES]
+
+    def work_types() -> list[str]:
+        """Built-in work types, then the ones added from the console, with "other" last."""
+        return [w for w in WORK_TYPES if w != "other"] + [r["key"] for r in custom_types()] + ["other"]
+
+    def work_type_labels() -> dict:
+        return {r["key"]: r.get("label") or r["key"] for r in custom_types()}
+
+    def keywords_custom_first(kw: dict) -> dict:
+        # Added types are usually narrower ("tunnel"), so their words are matched before the
+        # broad built-in ones ("construction of" -> building).
+        first = [r["key"] for r in custom_types()]
+        return {k: kw[k] for k in first if k in kw} | {k: v for k, v in kw.items() if k not in first}
 
     def enabled() -> bool:
         return setting(S_ENABLED, "0") == "1"
@@ -351,6 +453,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         return {
             "enabled": enabled(), "providers": [p for p in providers(True) if p.get("enabled")],
             "options": options(), "keywords": keywords(), "builder": builder(), "flags": flags(),
+            "work_types": work_types(), "work_type_labels": work_type_labels(),
             "rules": rules, "limits": st.all_limits(), "prefs": st.all_prefs(), "now": time.time(),
         }
 
@@ -565,7 +668,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     def screener_status(user_id: int = Depends(client_api.require_client_user)) -> dict:
         hb = heartbeat()
         return {"enabled": enabled(), "last_run": hb.get("last_run") or hb.get("at"), "can_edit": can_edit(user_id),
-                "work_types": WORK_TYPES}
+                "work_types": work_types(), "work_type_labels": work_type_labels()}
 
     @client.get("/screener/results")
     def screener_results(verdict: str = "eligible,borderline", since: float = 0, include_dismissed: bool = False,
@@ -590,7 +693,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     @client.get("/screener/limits")
     def screener_limits(user_id: int = Depends(client_api.require_client_user)) -> dict:
         require_active(user_id)
-        return {"limits": st.get_limits(owner_of(user_id)), "can_edit": can_edit(user_id), "work_types": WORK_TYPES}
+        return {"limits": st.get_limits(owner_of(user_id)), "can_edit": can_edit(user_id), "work_types": work_types(), "work_type_labels": work_type_labels()}
 
     @client.put("/screener/limits")
     def screener_limits_save(body: dict, user_id: int = Depends(client_api.require_client_user)) -> dict:
@@ -600,7 +703,10 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                                              "message": "Only your organisation's admins can change these limits."})
         if len(json.dumps(body or {})) > 20000:
             raise HTTPException(413, "Too large.")
-        st.set_limits(owner_of(user_id), body or {}, user_id)
+        data = dict(body or {})
+        if "criteria" in data:
+            data["criteria"] = clean_criteria(data.get("criteria"))
+        st.set_limits(owner_of(user_id), data, user_id)
         raise_flag("rescreen")
         return screener_limits(user_id)
 
@@ -608,7 +714,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     def screener_prefs(user_id: int = Depends(client_api.require_client_user)) -> dict:
         require_active(user_id)
         p = ensure_prefs(user_id)
-        return {"filters": p.get("filters") or {}, "instructions": p.get("instructions") or "", "work_types": WORK_TYPES}
+        return {"filters": p.get("filters") or {}, "instructions": p.get("instructions") or "", "work_types": work_types(), "work_type_labels": work_type_labels()}
 
     @client.put("/screener/prefs")
     def screener_prefs_save(body: PrefsIn, user_id: int = Depends(client_api.require_client_user)) -> dict:
@@ -629,7 +735,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         require_active(user_id)
         if not can_edit(user_id):
             raise HTTPException(403, detail={"reason": "org_admin_only", "message": "Only org admins can do this."})
-        if body.work_type not in WORK_TYPES:
+        if body.work_type not in work_types():
             raise HTTPException(400, "Unknown work type.")
         key = body.dept_key or org_key_for(body.dept_name)
         existing = st.find_rule(owner_of(user_id), key, body.work_type, ("approved",))
@@ -658,7 +764,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         return {"enabled": enabled(), "providers": providers(False), "options": options(), "builder": builder(),
                 "key_set": bool(setting(S_KEY_HASH, "")), "heartbeat": hb,
                 "online": bool(hb.get("at")) and time.time() - float(hb.get("at") or 0) < 180,
-                "work_types": WORK_TYPES, "verdicts": VERDICTS}
+                "work_types": work_types(), "verdicts": VERDICTS, "work_type_labels": work_type_labels()}
 
     @admin.get(base)
     def admin_screener() -> dict:
@@ -694,14 +800,14 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                     raise RuntimeError("No API key for this row.")
                 ans = ai_list.candidate(dict(p, doc_model=""), lambda _m: None).json_call(
                     "Classify the tender's work type.", sample,
-                    {"type": "object", "properties": {"work_type": {"type": "string", "enum": WORK_TYPES}},
+                    {"type": "object", "properties": {"work_type": {"type": "string", "enum": work_types()}},
                      "required": ["work_type"], "additionalProperties": False}, effort="low", max_tokens=400)
                 return {"ok": True, "answer": json.dumps(ans)[:500], "ms": int((time.time() - t0) * 1000)}
             except Exception as e:
                 return {"ok": False, "error": f"{p['name']}: {str(e)[:480]}", "ms": int((time.time() - t0) * 1000)}
         try:
             text = chat(p,[{"role": "system", "content": "Classify the tender's work type. Answer JSON "
-                                                          '{"work_type": one of ' + json.dumps(WORK_TYPES) + "}."},
+                                                          '{"work_type": one of ' + json.dumps(work_types()) + "}."},
                             {"role": "user", "content": sample}], max_tokens=200, timeout=45)
             return {"ok": True, "answer": text[:500], "ms": int((time.time() - t0) * 1000)}
         except ProviderError as e:
@@ -723,12 +829,50 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
 
     @admin.get(base + "/keywords")
     def admin_keywords() -> dict:
-        return {"keywords": keywords(), "work_types": WORK_TYPES}
+        return {"keywords": keywords(), "work_types": work_types(), "work_type_labels": work_type_labels()}
 
     @admin.put(base + "/keywords")
     def admin_keywords_save(body: dict) -> dict:
         kw = {k: [str(w).strip().lower() for w in v if str(w).strip()][:200]
-              for k, v in (body.get("keywords") or {}).items() if k in WORK_TYPES and isinstance(v, list)}
+              for k, v in (body.get("keywords") or {}).items() if k in work_types() and isinstance(v, list)}
+        put(S_KEYWORDS, keywords_custom_first(kw))
+        raise_flag("rescreen")
+        return admin_keywords()
+
+    @admin.post(base + "/work-types")
+    def admin_work_type_add(body: dict) -> dict:
+        """Add a work type (e.g. "Tunnels"). Its name becomes its first keyword and the AI is
+        told about it, so new listings can be sorted into it."""
+        label = " ".join(str((body or {}).get("label") or "").split())[:40]
+        key = slug_work_type(label)
+        if not key:
+            raise HTTPException(400, "Give the work type a name.")
+        existing = work_types()
+        singular = key[:-1] if key.endswith("s") else key
+        clash = next((w for w in existing if w in (key, singular) or w.rstrip("s") == singular), None)
+        if clash:
+            raise HTTPException(409, f"That work type already exists ({clash}).")
+        rows = custom_types()
+        if len(rows) >= CUSTOM_TYPES_MAX:
+            raise HTTPException(400, f"At most {CUSTOM_TYPES_MAX} added work types.")
+        put(S_WORK_TYPES, rows + [{"key": key, "label": label}])
+        kw = keywords()
+        words = work_type_words(label) + [str(w).strip().lower() for w in (body or {}).get("keywords") or []
+                                          if str(w).strip()]
+        kw[key] = list(dict.fromkeys(words))[:200]
+        put(S_KEYWORDS, keywords_custom_first(kw))
+        raise_flag("rescreen")
+        return admin_keywords() | {"added": key}
+
+    @admin.delete(base + "/work-types/{key}")
+    def admin_work_type_delete(key: str) -> dict:
+        rows = custom_types()
+        if key not in {r["key"] for r in rows}:
+            raise HTTPException(404 if key not in WORK_TYPES else 400,
+                                "Built-in work types can't be removed." if key in WORK_TYPES else "Unknown work type.")
+        put(S_WORK_TYPES, [r for r in rows if r["key"] != key])
+        kw = keywords()
+        kw.pop(key, None)
         put(S_KEYWORDS, kw)
         raise_flag("rescreen")
         return admin_keywords()
@@ -743,7 +887,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         rule = st.get_rule(rule_id)
         if not rule or rule["scope"] != "global":
             raise HTTPException(404, "Rule not found.")
-        if body.work_type not in WORK_TYPES:
+        if body.work_type not in work_types():
             raise HTTPException(400, "Unknown work type.")
         rule.update(dept_name=body.dept_name or rule["dept_name"], dept_pattern=body.dept_pattern,
                     work_type=body.work_type, similar=body.similar, turnover=body.turnover, note=body.note)
@@ -753,7 +897,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
 
     @admin.post(base + "/rules")
     def admin_rule_add(body: RuleIn) -> dict:
-        if body.work_type not in WORK_TYPES:
+        if body.work_type not in work_types():
             raise HTTPException(400, "Unknown work type.")
         rid = st.save_rule({"scope": "global", "dept_key": body.dept_key or org_key_for(body.dept_name),
                             "dept_name": body.dept_name, "dept_pattern": body.dept_pattern, "work_type": body.work_type,
@@ -833,7 +977,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
             row = titles.get(t.get("tender_db_id")) or {}
             t["title"] = row.get("title", "") if row else ((t.get("upload") or {}).get("title") or "Uploaded documents")
             t["tender_ref"] = row.get("tender_id", "")
-        return {"items": items, "work_types": WORK_TYPES}
+        return {"items": items, "work_types": work_types()}
 
     @admin.get(base + "/training/candidates")
     def admin_training_candidates(q: str = "", limit: int = 30) -> dict:
@@ -857,7 +1001,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
         if not rows:
             raise HTTPException(404, "Tender not found.")
         t = rows[0]
-        wt = body.work_type if body.work_type in WORK_TYPES else guess_work_type(
+        wt = body.work_type if body.work_type in work_types() else guess_work_type(
             f"{t.get('title', '')} {t.get('work_description') or ''}", keywords())
         name = body.dept_name or t["dept_name"]
         tid = st.add_training({"tender_db_id": t["id"], "dept_key": org_key_for(name) if body.dept_name else t["dept_key"],
@@ -871,7 +1015,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                               notes: str = Form(""), title: str = Form(""),
                               files: list[UploadFile] = File(...)) -> dict:
         # Department and value are optional: left blank, the reader takes them from the documents.
-        if work_type not in WORK_TYPES:
+        if work_type not in work_types():
             raise HTTPException(400, "Unknown work type.")
         dept_name = (dept_name or "").strip()
         value = None
@@ -922,7 +1066,7 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
     @admin.patch(base + "/training/{item_id}")
     def admin_training_patch(item_id: int, body: TrainingPatch) -> dict:
         fields = {k: v for k, v in body.model_dump().items() if v is not None}
-        if "work_type" in fields and fields["work_type"] not in WORK_TYPES:
+        if "work_type" in fields and fields["work_type"] not in work_types():
             raise HTTPException(400, "Unknown work type.")
         if "dept_name" in fields:
             fields["dept_key"] = org_key_for(fields["dept_name"])
@@ -1012,10 +1156,45 @@ def register(client, admin, *, core, client_api, bid_store, connect, setting, ma
                                      "gold": gold_val, "source": (source or "manual")[:40], "model": ""})
         return st.get_library(eid) or {}
 
+    def owner_list(limits: dict) -> list[dict]:
+        """Organisations, then individual users (not in an organisation), for the console's picker."""
+        import org_access
+
+        out = []
+        try:
+            with client_api._get_db() as conn:
+                for o in org_access.list_orgs(conn):
+                    out.append({"owner_key": f"org:{o['id']}", "label": o["name"] or f"Organisation {o['id']}",
+                                "kind": "organisation"})
+                rows = conn.execute(
+                    "SELECT u.id, u.display_name, u.email FROM client_users u "
+                    "WHERE u.status='active' AND NOT EXISTS (SELECT 1 FROM client_org_members m WHERE m.user_id=u.id) "
+                    "ORDER BY LOWER(u.email), u.id").fetchall()
+                for r in rows:
+                    out.append({"owner_key": f"user:{int(r[0])}", "label": str(r[1] or "").strip() or str(r[2] or ""),
+                                "kind": "user"})
+        except Exception as e:  # the picker still shows owners that already have limits
+            print(f"[screener] owner list failed: {e}")
+        known = {o["owner_key"] for o in out}
+        out += [{"owner_key": k, "label": k, "kind": "other"} for k in sorted(limits) if k not in known]
+        return out
+
     @admin.get(base + "/orgs")
     def admin_orgs() -> dict:
         overrides = [r for r in st.list_rules(scope=None) if r["scope"] != "global"]
-        return {"limits": st.all_limits(), "overrides": overrides}
+        limits = st.all_limits()
+        return {"limits": limits, "overrides": overrides, "owners": owner_list(limits)}
+
+    @admin.put(base + "/orgs/{owner_key}/limits")
+    def admin_org_limits_save(owner_key: str, body: dict) -> dict:
+        if not OWNER_KEY_RE.match(owner_key or ""):
+            raise HTTPException(400, "owner_key must look like org:<id> or user:<id>.")
+        if len(json.dumps(body or {})) > 20000:
+            raise HTTPException(413, "Too large.")
+        data = clean_limits(body, work_types())
+        st.set_limits(owner_key, data, None)
+        raise_flag("rescreen")
+        return {"owner_key": owner_key, "limits": st.get_limits(owner_key)}
 
     @admin.get(base + "/stats")
     def admin_stats() -> dict:

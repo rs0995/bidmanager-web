@@ -47,3 +47,4 @@
 ----
 2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.
 - Tender AI: per-organisation qualification criteria (turnover, largest works, free-text lines) in Tenders for you; the screener and agent use them. Removed the API-keys help line in AI models.
+- Tender Screener: add your own work types (e.g. Tunnels) under Qualification criteria; the screener and AI sort tenders into them. "Remove" only shows on criteria lines that have text.

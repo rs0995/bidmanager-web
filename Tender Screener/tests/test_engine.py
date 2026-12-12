@@ -33,6 +33,13 @@ class ValueTests(unittest.TestCase):
         self.assertIsNone(engine.keyword_work_type("Supply of laptops"))
         self.assertEqual(engine.keyword_work_type("Repairs to municipal school building"), "building")
 
+    def test_work_type_added_in_console(self):
+        kw = {"tunnels": ["tunnels", "tunnel"], **engine.DEFAULT_KEYWORDS}
+        allowed = engine.WORK_TYPES[:-1] + ["tunnels", "other"]
+        self.assertEqual(engine.keyword_work_type("Construction of tunnel at Thane", kw, allowed), "tunnels")
+        # an older server (no list) still gets only the built-ins
+        self.assertEqual(engine.keyword_work_type("Construction of tunnel at Thane", kw), "other")
+
 
 class ScreenTests(unittest.TestCase):
     def t(self, chain):

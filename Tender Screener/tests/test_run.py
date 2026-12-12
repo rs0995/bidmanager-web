@@ -80,6 +80,21 @@ def work_type_answer(system, user):
     return '{"items": [{"id": 1, "match": true, "reason": "Mumbai road work"}]}'
 
 
+class AIWorkTypeTests(unittest.TestCase):
+    def test_added_types_are_offered_and_accepted(self):
+        seen = {}
+
+        def answer(system, user):
+            seen["system"] = system
+            return '{"items": [{"id": 1, "type": "tunnels"}, {"id": 2, "type": "spaceship"}]}'
+
+        ai = fake_ai(answer)([{"name": "x", "base_url": "u", "model": "m", "api_key": "k"}], 600)
+        labels, _ = ai.work_types([{"id": 1, "title": "Twin tube tunnel"}, {"id": 2, "title": "?"}],
+                                  ["road", "tunnels", "other"], {"tunnels": "Tunnels"})
+        self.assertIn("tunnels", seen["system"])
+        self.assertEqual(labels, {1: "tunnels", 2: "other"})
+
+
 class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

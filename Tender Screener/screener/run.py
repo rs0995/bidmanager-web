@@ -129,7 +129,8 @@ class Screener:
             if k in known:
                 out[t["id"]] = tuple(known[k])  # type: ignore[assignment]
                 continue
-            wt = engine.keyword_work_type(f"{t.get('title') or ''} {t.get('work_description') or ''}", kw)
+            wt = engine.keyword_work_type(f"{t.get('title') or ''} {t.get('work_description') or ''}", kw,
+                                          cfg.get("work_types"))
             if wt:
                 out[t["id"]] = (wt, "keywords")
             else:
@@ -137,7 +138,7 @@ class Screener:
         if unclear and ai.available:
             for chunk in batches(unclear, int((cfg.get("options") or {}).get("batch_size") or 50)):
                 try:
-                    labels, name = ai.work_types(chunk)
+                    labels, name = ai.work_types(chunk, cfg.get("work_types"), cfg.get("work_type_labels"))
                 except AIError:
                     break
                 for t in chunk:
