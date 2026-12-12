@@ -1,0 +1,21 @@
+
+----
+2026-12-12 IST - Gemma accuracy investigation: backed up captcha_llm.py, tests and API handoff; adding guarded NIC glyph-height case correction.
+
+----
+2026-12-12 IST - Gemma: guarded NIC glyph-height case correction improves labelled exact accuracy 24/42 -> 29/42, zero correct-answer regressions. 69 tests + 5 subtests passed; live isolated OCI test accepted 2/5. Not deployed.
+
+----
+2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.
+----
+2026-12-12 15:56 Claude session (Mac): Tender AI qualification criteria
+- BidManagerControl.jsx: removed the "API keys: Claude — console.anthropic.com…" paragraph in AI models; new ScreenerOrgCriteria card (Tenders for you tab): per-organisation turnover, largest works, free-text criteria lines.
+- server/bid_agent/screener_routes.py: clean_criteria/clean_limits/limits_text; PUT /admin/bid-agent/screener/orgs/{owner_key}/limits; GET .../orgs returns owners; client limits PUT normalises criteria.
+- server/bid_agent/server_routes.py: training_text adds the organisation qualification for the agent.
+- server/API_CHANGES.md: criteria field + route. New test: server/test_screener_criteria.py. (Tender Screener/screener ai.py+run.py: AI criteria check.)
+
+----
+18:32  Tender Screener: work types can be added/removed from the console (Qualification criteria -> Add work type); the name becomes a keyword and the AI is told. POST/DELETE /admin/bid-agent/screener/work-types; screener service uses the server list. Criteria "Remove" only shows on lines with text. Files: server/bid_agent/screener_routes.py (+ bid_agent_server mirror synced, incl. earlier 9956fcb drift), Tender Screener/screener/{engine,ai,run}.py, BidManagerControl.jsx, server/test_screener_criteria.py, Tender Screener tests, API_CHANGES §21. Not deployed.
+
+----
+18:34  Deployed the work-types change from the Mac mini (deploy-backend.sh, full rebuild); VM matched HEAD beforehand; /keywords serves work_type_labels; screener service restarted OK.

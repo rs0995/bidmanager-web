@@ -1,0 +1,139 @@
+"""OpenAI-compatible chat providers (Groq, Google Gemini, OpenRouter, Ollama …).
+
+Used by the Tender Screener: the rulebook builder's "reader model" when it isn't
+Claude, and the console's provider test. ``CompatLLM`` offers the same
+``json_call`` interface as ``llm.LLM`` so the Bid Agent's criteria reader can run
+on any of these providers (text pages only: ``supports_pdf = False``).
+
+Standard library only (urllib), so the server needs no new dependency.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+# Pre-filled in the console; the operator can change models and URLs.
+DEFAULT_PROVIDERS = [
+    {"name": "groq", "label": "Groq (free tier)", "base_url": "https://api.groq.com/openai/v1",
+     "model": "openai/gpt-oss-120b", "enabled": False},
+    {"name": "gemini", "label": "Google Gemini (free tier)",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash",
+     "enabled": False},
+    {"name": "openrouter", "label": "OpenRouter (:free models)", "base_url": "https://openrouter.ai/api/v1",
+     "model": "openai/gpt-oss-120b:free", "enabled": False},
+    {"name": "ollama", "label": "Ollama (Mac mini)", "base_url": "http://mac-mini:11434/v1",
+     "model": "qwen3.5:9b", "enabled": False},
+]
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+def chat(provider: dict, messages: list[dict], *, json_mode: bool = True, max_tokens: int = 4000,
+         timeout: float = 60.0) -> str:
+    """One chat completion; returns the assistant text. Raises ProviderError."""
+    url = provider["base_url"].rstrip("/") + "/chat/completions"
+    body: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens,
+                            "temperature": 0}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    headers = {"Content-Type": "application/json"}
+    if provider.get("api_key"):
+        headers["Authorization"] = f"Bearer {provider['api_key']}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise ProviderError(f"{provider.get('name')}: HTTP {e.code} {detail}", e.code) from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise ProviderError(f"{provider.get('name')}: {e}") from e
+    try:
+        return data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError) as e:
+        raise ProviderError(f"{provider.get('name')}: unexpected answer {str(data)[:200]}") from e
+
+
+def parse_json(text: str) -> Any:
+    """JSON from a model answer (tolerates ```json fences and text around it)."""
+    t = (text or "").strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except ValueError:
+        m = re.search(r"[\[{].*[\]}]", t, re.S)
+        if not m:
+            raise
+        return json.loads(m.group(0))
+
+
+class CompatLLM:
+    """``llm.LLM``-like adapter for one OpenAI-compatible provider."""
+
+    supports_pdf = False
+
+    def __init__(self, provider: dict, log: Callable[[str], None] = lambda _m: None):
+        self.provider = provider
+        self.model = f"{provider.get('name')}:{provider.get('model')}"
+        self.log = log
+        self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+        self._lock = threading.Lock()
+
+    @property
+    def available(self) -> bool:
+        return bool(self.provider.get("base_url") and self.provider.get("model"))
+
+    def count(self, msg=None) -> None:
+        with self._lock:
+            self.usage["calls"] += 1
+
+    def json_call(self, system: str, content, schema: dict, *, effort: str = "medium", max_tokens: int = 32000) -> Any:
+        if not isinstance(content, str):
+            content = "\n\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        prompt = (f"{system}\n\nAnswer with JSON only, matching this JSON schema:\n"
+                  f"{json.dumps(schema, separators=(',', ':'))}")
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                text = chat(self.provider, [{"role": "system", "content": prompt},
+                                            {"role": "user", "content": content}],
+                            max_tokens=min(max_tokens, 16000), timeout=180)
+                self.count()
+                return parse_json(text)
+            except ProviderError as e:
+                last = e
+                if e.status == 429:
+                    time.sleep(20 * (attempt + 1))
+                    continue
+                raise
+            except ValueError as e:
+                last = e
+                continue
+        raise RuntimeError(f"{self.model}: no usable answer ({last})")
+
+
+class NotedLLM:
+    """Wraps an LLM so every call carries the operator's note for this training item
+    (e.g. "criteria are in NIT clause 4; ignore the JV clause")."""
+
+    def __init__(self, inner, note: str):
+        self._inner = inner
+        self._note = (note or "").strip()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def json_call(self, system: str, content, schema: dict, **kw):
+        if self._note:
+            system = f"{system}\n\nNote from the person who chose this tender: {self._note}"
+        return self._inner.json_call(system, content, schema, **kw)

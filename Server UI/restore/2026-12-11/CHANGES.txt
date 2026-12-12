@@ -1,0 +1,44 @@
+----
+2026-12-11 10:45  nggepnic: site name in logs/captcha prompts; auto-fetch organisations when portal ids are missing
+  server/scrapers/nggepnic.py: Client(label=site name) replaces the hard-coded 'Eprocure' in every log line and captcha context; fetch_tenders reads the organisation list first (one captcha) when selected orgs have no portal id; still-missing orgs are named as renamed/unlisted.
+  Tests: test_nggepnic.py OtherNicSiteTests.
+----
+2026-12-11 16:15  on-server captcha OCR (ddddocr)
+  server/captcha_ocr.py (new): flatten transparent captcha to black-on-white + margin, ddddocr read, plausibility filter.
+  server/app_core.py: ScraperBackend.local_ocr_attempts() / auto_captcha_attempts(); solve_captcha_with_ai(image, attempt=None) uses OCR for the first captcha_ocr_attempts tries.
+  server/scrapers/nggepnic.py: solver budget = OCR tries + AI tries (no AI tries / no waits when provider is manual).
+  server/Dockerfile: libgl1 libglib2.0-0; ddddocr model load check. server/requirements.txt: ddddocr==1.6.1.
+  Tests: test_captcha_ocr.py (+ test_fixtures/captcha), test_nggepnic.py fixed attempt budget. API_CHANGES.md s18.
+----
+2026-12-11 16:29  captcha answers: letters and digits only
+  server/scrapers/nggepnic.py: is_valid_captcha_answer(); _solve_with_captcha trims and refuses any OCR/AI/manual answer with non-alphanumeric characters (not submitted, counts as a failed try).
+  server/captcha_ocr.py: readings with other characters are rejected instead of stripped.
+  Tests: test_nggepnic.py CaptchaAnswerCheckTests, test_captcha_ocr.py. API_CHANGES.md s18.
+----
+2026-12-11 16:49  server-side captcha pushes -> BM Server app only
+  server/apns_push.py: app 'bmserver' (topic APNS_TOPIC_BMSERVER, default com.raku.s0995.bidmanager-server).
+  server/app_core.py: table admin_push_tokens (+ Postgres double-precision timestamps).
+  server/api_server.py: POST /admin/push/register, /admin/push/unregister; _push_admin_captcha_needed() for ownerless job captchas (replaces the captcha-admin push to Bidwise); captcha_push_recipients removed.
+  server/client_api.py: ownerless-captcha access for Bidwise admins removed (back to own captchas only).
+  Tests: test_push_notification_pass.py. API_CHANGES.md s19. NOT deployed: waits for the BM Server app push build.
+----
+2026-12-11 17:38  captcha OCR: alphanumeric-only decoding
+  server/captcha_ocr.py: decode_alnum() masks non-alphanumeric classes per CTC position (best letter/digit replaces a winning symbol); read() runs the ONNX session directly, falls back to classification() + strict filter.
+  Tests: test_captcha_ocr.py (DecodeTests, 7 labelled real captchas in test_fixtures/captcha). API_CHANGES.md s18.
+----
+2026-12-11 17:47  captcha OCR test set: 19 more operator-confirmed portal captchas (26 total) in server/test_fixtures/captcha; test floors 4 exact / 16 ignoring case.
+----
+2026-12-11 17:54  captcha OCR: capitals by glyph height (captcha_ocr_case_fix, default off)
+  server/captcha_ocr.py: decode_alnum() can return character frame positions; glyph_boxes() (4x4 noise strip, components >=25 px), fix_case() (per-image alignment, snap, cap top<=7 / small 9.5-11, else keep); read(case_fix=).
+  server/app_core.py: solve_captcha_with_ai passes setting captcha_ocr_case_fix (default false).
+  Tests: test_captcha_ocr.py CaseFixTests. API_CHANGES.md s18.
+----
+2026-12-11 18:05  captcha OCR: 16 holdout captchas (operator-labelled) added, 42 total; case fix confirmed (holdout 2->3 exact, 11 fixed / 1 broken). Floors 6 exact / 24 ignoring case; case-fix floor 10.
+----
+2026-12-11 19:14  local vision-LLM captcha step (Gemma 4 via Ollama on the Mac)
+  server/captcha_llm.py (new): tested request (api/generate, think false, white 4x LANCZOS, fixed prompt), answer -> alnum + expected length, 5-min skip when unreachable.
+  server/app_core.py: local_llm_attempts(), captcha_attempt_source(); auto_captcha_attempts = LLM + OCR + AI; solve_captcha_with_ai routes try N to LLM / OCR / AI (llm/ocr counts pinned per solve).
+  server/scrapers/nggepnic.py: pins the LLM/OCR split per solve, labels tries LLM/OCR/AI.
+  Tests: test_captcha_llm.py (mocked HTTP); test_nggepnic.py pins LLM tries to 0. API_CHANGES.md s20. Off until captcha_llm_endpoint is set.
+----
+2026-12-11 19:17  admin config: captcha_llm_* / captcha_answer_length / captcha_ocr_* added to ADMIN_CONFIG_KEYS (defaults = code defaults; LLM off) so the console/API can set them. Test in test_captcha_llm.py.

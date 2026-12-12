@@ -1,0 +1,10 @@
+----
+2026-12-06 00:44 Department library + optional department/value on training upload (session: Server UI console/server)
+- server/bid_agent/screener_store.py: table screener_library + list/get/approved/save_library_draft/update/approve/delete.
+- server/bid_agent/openai_compat.py: library_text() + LibraryLLM wrapper (profile on every call, gold on the criteria call).
+- server/bid_agent/screener_routes.py: optional dept_name/value_cr on upload; value_from_text/value_from_docs; read_training fills dept/value, uses the approved entry, drafts one after a good read; /library routes + /library/import.
+- server/bid_agent/server_routes.py: the Bid Agent analyse path uses the approved entry (library_llm).
+- bid_agent_server/bid_agent/*: mirrored (identical). New test bid_agent_server/tests/test_screener_library.py.
+- Tender Screener/screener/run.py: the rule builder skips items without dept_key.
+- deploy/oci/import_screener_library.py: new Mac library importer.
+- BidManagerControl.jsx: ScreenerTraining upload optional fields + "found on read"; new ScreenerLibrary card.

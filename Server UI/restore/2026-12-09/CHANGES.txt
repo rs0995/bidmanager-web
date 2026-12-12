@@ -1,0 +1,17 @@
+----
+2026-12-09 nggepnic step 2 (tenders). Backed up server/scrapers/nggepnic.py, server/app_core.py, server/test_nggepnic.py, server/API_CHANGES.md.
+- scrapers/nggepnic.py: fetch_tenders (per-org captcha, tender-list-by-organisation paging, tender-info-details for new/changed tenders, nggepnic_tenders state table) and refresh_details; captcha solver generalised (_solve_with_captcha) and no longer fetches an image it will not use when manual fallback is off.
+- app_core.py: fetch_tenders_logic and refresh_tender_details_logic dispatch to nggepnic instead of no-op.
+- test_nggepnic.py: 12 new tender/parsing tests; old "not ported" test split.
+- API_CHANGES.md: section 13 updated.
+----
+2026-12-09 18:38  captcha pushes for all captchas + Eprocure (nggepnic) document downloads
+  server/api_server.py: captcha_push_recipients() (setting captcha_push_user_ids, default active org admins); ownerless job captchas now pushed to them, push body names the context.
+  server/client_api.py: /client/captcha/pending + answer also serve ownerless captchas to captcha admins.
+  server/scrapers/nggepnic.py: step 3 downloads (validate-with-captcha + GET; NIT/pre-bid singly, work items as <id>.zip, corrigenda best effort); stops run when a captcha can't be solved.
+  server/app_core.py: download dispatch to nggepnic.  Tests: test_push_notification_pass.py, test_nggepnic.py. API_CHANGES.md s13 + s16.
+----
+2026-12-09 19:19  nggepnic step 4: status, results, portal search
+  server/scrapers/nggepnic.py: check_status / fetch_status_single / download_results / portal_search via /rightmenu/tender-status-list (captcha) + /home/get-tender-summary-list; result docs into Results.
+  server/app_core.py: dispatch for the four actions; one-time nggepnic_status_url_v1 migration (status_url -> nggepnic/#/TenderStatus).
+  Tests: test_nggepnic.py (NggepnicStatusTests). API_CHANGES.md s13.

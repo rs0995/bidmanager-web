@@ -1,0 +1,50 @@
+----
+2026-12-06 00:44 Tender AI training: upload needs only the documents; department and tender value are optional and are read from the documents.
+2026-12-06 00:44 New Department library (Training tab): each department gets a profile and a checked example. Training drafts them, you approve them, and then every AI model (Ollama included) uses them, so switching models needs no retraining. The Mac Tender QC library can be imported.
+----
+2026-12-08 15:05 Daily schedules no longer get lost in the queue. When the pause window lifted, every website came due at once and only one can run at a time, so the sites at the back were dropped 45 minutes later without ever starting - and the schedule still moved on as if they had run. Waiting in the queue now has its own, much longer limit ("Give up on a queued job after"), a job that never started is retried the same day instead of waiting for tomorrow, and the site that has gone longest without a run goes first.
+- macOS app: Server UI now also packages as an Apple Silicon .dmg (build_admin_electron_mac.sh); Windows behaviour unchanged.
+----
+2026-12-08 16:10 Stuck jobs no longer hold up the queue. If a running job shows no progress for 5 minutes it is stopped, the next job runs, and the stuck one is retried once everything else has finished; if the retry is stuck for 10 minutes it is cancelled. Both times are in Settings > Job queue.
+- Backend build no longer excludes Python's unittest module, which the scrapers' Google API libraries need to load in the packaged app.
+----
+2026-12-09 04:25 Eprocure (new site): Fetch Tenders and Refresh Details now work. Each organisation needs one captcha (auto-solved, or typed in by you), then all its tenders are read with value, EMD, location, category and corrigendum count. Status checks and document downloads for Eprocure are still to come.
+----
+2026-12-09 18:38
+- Every manual CAPTCHA now sends a phone push: scheduled/console jobs go to org admins (or setting captcha_push_user_ids), who can answer in Bidwise.
+- Eprocure (new site): tender document downloads work (one captcha per file; work item documents as one zip).
+----
+2026-12-09 19:19
+- Eprocure (new site): Check Status, Fetch Status, Download Results and Portal Search work again (one captcha per tender; result documents saved under Results).
+----
+2026-12-10 18:56
+- MahaTenders, ETenders and Rajasthan moved to NIC's new website (like Eprocure); they had stopped picking up new tenders. They now use the new-site scraper: tenders, downloads, status and results work again (one captcha per organisation, auto-solved or pushed to your phone).
+----
+2026-12-11 10:45
+- New NIC sites: logs and captcha prompts now name the right site (they all said Eprocure). A first tender fetch on MahaTenders/ETenders/Rajasthan now loads the organisation list itself instead of failing.
+----
+2026-12-11 16:15
+- Captchas are now read on the server itself by OCR first (free, instant), then Gemini, then your phone - far fewer captcha pushes. Settings: captcha_ocr_enabled, captcha_ocr_attempts.
+----
+2026-12-11 16:29
+- Captcha answers (OCR, Gemini or typed) are checked to be letters and digits only before they are sent; anything else is refused and a fresh captcha is tried.
+----
+2026-12-11 16:49
+- CAPTCHA pushes for scheduled/console jobs now go only to the BM Server app (not Bidwise); app-started jobs still notify the user who started them.
+----
+2026-12-11 17:38
+- On-server captcha OCR can now only produce letters and digits; it reads more real captchas correctly (5 of 7 ignoring capitals, up from 3).
+----
+2026-12-11 17:54
+- Captcha OCR can correct capitals from letter height (setting captcha_ocr_case_fix, off until confirmed on fresh captchas).
+----
+2026-12-11 19:14
+- Captchas can now be read first by a local AI model (Gemma 4 on the office Mac): about half are read right on the first try. Then the on-server OCR, then your phone. Setting: captcha_llm_endpoint.
+
+----
+2026-12-12 IST - Gemma: guarded NIC glyph-height case correction improves labelled exact accuracy 24/42 -> 29/42, zero correct-answer regressions. 69 tests + 5 subtests passed; live isolated OCI test accepted 2/5. Not deployed.
+
+----
+2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.
+- Tender AI: per-organisation qualification criteria (turnover, largest works, free-text lines) in Tenders for you; the screener and agent use them. Removed the API-keys help line in AI models.
+- Tender Screener: add your own work types (e.g. Tunnels) under Qualification criteria; the screener and AI sort tenders into them. "Remove" only shows on criteria lines that have text.

@@ -1,0 +1,6 @@
+----
+2026-12-10 18:56  MahaTenders / ETenders / Rajasthan -> nggepnic (new NIC app at site root)
+  server/scrapers/nggepnic.py: spa_base() (app location from the website URL), Client(host, spa), tender_link(site, id); docstring.
+  server/app_core.py: one-time nggepnic_nic_sites_v1 migration (3 hosts -> nggepnic, new url/status_url).
+  server/api_server.py: add-website detection treats '/#/' URLs as nggepnic.
+  Tests: test_nggepnic.py (migration, app location), test_nprocure.py / test_tender_integrity.py / test_job_runtime.py keep a classic NIC site explicitly. API_CHANGES.md s17.

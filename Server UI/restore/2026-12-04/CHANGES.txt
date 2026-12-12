@@ -1,0 +1,45 @@
+----
+2026-12-04 (BM Server session, on the Mac mini) - Request: the Tender Screener server changes were on branch feat/bid-agent only; incorporate them here by hand (no git merge) and deploy.
+  Source commits (origin/feat/bid-agent): dc530ef (Bid Agent parallel / only the parts asked), 92b855b (Claude finds and reads the criteria pages), 16927da + e481c80 (screener server: openai_compat.py, screener_store.py, screener_routes.py, criteria.py supports_pdf guard, server_routes.py register), 3411961 (Tender Screener/ service, deploy/oci compose + .env.example + deploy-backend.sh), cbb652e (console Tender Screener tab), c893345 (Client UI For you page).
+  Fitted onto this branch's newer code: llm.py keeps the multi-provider LLM (lock added to the provider path too), chat.py keeps _run_turn_other (serial tools there), deploy-backend.sh keeps the macOS tar flags. bid_agent_server/bid_agent/ mirrored, identical.
+  Backups: restore/2026-12-04/server/bid_agent/*.py, BidManagerControl.jsx, CHANGELOG_PENDING.txt, server/API_CHANGES.md. API_CHANGES: screener is section 10 (ours already uses 6-9) + two Bid Agent notes in section 5.
+  Bidwise part (b2e3fed) left to the Bidwise session, which was porting it at the same time.
+  Tests: server 359 passed; bid_agent_server 48 passed, 2 skipped (LibreOffice); Tender Screener 14 passed.
+----
+2026-12-04 14:27  DEPLOYED from the Mac mini with deploy/oci/deploy-backend.sh --with-compose (full rebuild): the incorporated Bid Agent + Tender Screener code, and the pre-bid reminder change from 2026-11-24 13:30 (it was still undeployed). VM *.py matched HEAD before the deploy. New compose service 'screener' built and running; SCREENER_KEY created on the VM through POST /admin/bid-agent/screener/key and written to deploy/oci/.env without printing it (backup .env.bak-20261204). Checked: health OK; /admin/bid-agent/screener key_set true, online true, switch OFF; prebid_push_sent table present. API_CHANGES sections 9 and 10 marked LIVE.
+----
+2026-12-04 16:04  DEPLOYED e71fa8f (pre-bid reminders + Tender Screener) again from the Mac mini on request (deploy-backend.sh, full rebuild). VM files matched the repo before; health OK; screener service up; /admin/bid-agent/screener answers 401 without a key (route live).
+----
+14:26 — Request: copy the Tender Screener console changes into the desktop app, without merging branches.
+Files backed up (pre-change) and change:
+ - BidManagerControl.jsx : console part of commit cbb652e (branch feat/bid-agent) pasted in verbatim, no git merge/cherry-pick: the Screener block (WT_LABEL/tiers/turnover helpers, ScreenerPanel, ScreenerProviders, ScreenerRulebook, ScreenerTraining, ScreenerKeywords, ScreenerRecent) before the Bid Agent provider constants, NAV entry TSR "Tender Screener", Body screener: ScreenerPanel. The 2026-11-07 Bid Agent provider/model dropdowns are kept.
+Not copied: Screener server/service code (server/bid_agent/screener_*.py, openai_compat.py, Tender Screener/ service) — server session; Client UI / Bidwise pages.
+Status: done 2026-12-04. vite build OK; block verified identical to cbb652e (438 lines). Production has no Screener routes yet (/admin/bid-agent/screener 404), so the tab shows its "server does not have the Tender Screener yet" card until the server is deployed.
+
+----
+15:56 — Request: merge the Bid Agent and the Tender Screener into one tab, "Tender AI", and merge their functions ("the agent uses the screener, shows me tenders of my interest and does the further work").
+Files backed up (pre-change, same 2026-12-04 copy) and change:
+ - BidManagerControl.jsx : BID + TSR menu entries replaced by TAI "Tender AI" (TenderAIPanel). Sub-tabs: Overview (agent summary + screener service/switch/run/key), AI providers (agent model card + screening models), Training (agent instructions/learned + rulebook + training set + keywords), Tenders for you (screener results with an "Ask the agent" button per tender), Employers & forms, Try the agent. BidAgentPanel/ScreenerPanel split into useBidAgent/useScreener hooks + AgentAccessCard/AgentTraining/AgentEmployersForms/ScreenerStatus; all API calls unchanged. BidAgentConsoleChat gained initialTenderId/bare props; ScreenerRecent gained onAsk. Each half shows its own "not on this server yet" card if the server lacks it.
+Status: console done 2026-12-04, vite build OK; not checked in a running console.
+
+SERVER REQUEST (not done — the OCI Server Manager session was not running, message not delivered). For whichever session owns server/:
+ 1. The Screener exists only on origin/feat/bid-agent (16927da, 3411961, cbb652e, e481c80), split from feat/mobile-app on 2026-11-05; that branch lacks bid_agent/providers.py, the 2026-11-24 value-range/site_order changes and test_download_integrity.py. User said do not merge branches: bring the Screener server/service code over by copying, keeping the November work.
+ 2. One system: the agent provider setup/keys (anthropic/gemini/openai) usable by the Screener, free providers stay its cheap chain; Screener "for you" results feed the agent (bid pack + chat from a screened tender; optional auto-prepare for eligible tenders, off by default); agent instructions/learnings and the rulebook inform each other.
+ 3. Console contract wanted: one combined status call, "start the agent on this screened tender", and any unified AI config shape.
+ 4. API_CHANGES.md per app: Client UI and Bidwise "Tenders for you" become the agent entry point.
+
+----
+19:20 — Request: Gemini test said "Missing or invalid Authorization header"; the agent and the screener should use the same AI; remove the separate Bid Agent model, use the screener model list with its options, and add an Add button for more models.
+Cause of the Gemini error: the key was not saved in the screener's Gemini row (the test only sends a key saved on that row; the agent's key is separate). Fix: key in the Gemini row, Save, Test.
+Files backed up (2026-12-04 copy) and change:
+ - BidManagerControl.jsx : ScreenerProviders is the shared "AI models" list (agent + screener, in order): Add model (any OpenAI-compatible API; name/base URL/model/key, internal name custom-<slug>), Remove for non-default rows, checks before save, Test disabled until saved. Tender AI > AI providers shows only this list; the old Agent model card shows only until the server reports ai_source "list"; Overview shows the first model then.
+Server side sent to OCI Server Manager (Mac): agent runs on the list (native paths for anthropic/gemini/openai rows), agent keys migrated into rows, rulebook reader on the list, config ai_source/ai_first.
+Status: console done, vite build OK; not checked in a running console.
+
+2026-12-04 19:24  OCI Server Manager (Mac): one AI model list for the Bid Agent + Tender Screener (request from Desktop Server App)
+  new server/bid_agent/ai_list.py (ListLLM with fallback, migration of bid_agent_* keys into the screener rows)
+  server/bid_agent/openai_compat.py: default rows anthropic (claude-sonnet-5-5) + openai (gpt-5-mini); CompatLLM.chat_session
+  server/bid_agent/server_routes.py: make_llm = the list; chat falls back row by row; /config adds ai_source + ai_first; old key saves synced into rows
+  server/bid_agent/screener_routes.py: rows via ai_list; ProviderIn.doc_model; reader "list" default; native test-provider
+  server/bid_agent/chat.py: compat rows use llm.chat_session
+  server/API_CHANGES.md: sections 5 and 10 "One AI model list". Copied to bid_agent_server/bid_agent. Not deployed.

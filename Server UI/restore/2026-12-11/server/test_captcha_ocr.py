@@ -1,0 +1,93 @@
+"""On-server captcha OCR (captcha_ocr.py) and how the solver uses it."""
+
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+import app_core as core
+import captcha_ocr
+
+FIXTURES = Path(__file__).resolve().parent / "test_fixtures" / "captcha"
+
+
+class PrepareTests(unittest.TestCase):
+    def test_transparent_background_becomes_white_and_noise_is_dropped(self):
+        image = Image.new("RGBA", (20, 10), (0, 0, 0, 0))          # transparent "black"
+        image.putpixel((3, 3), (0, 0, 0, 255))                       # a glyph pixel
+        image.putpixel((5, 5), (0, 0, 255, 255))                     # blue noise
+        buf = io.BytesIO(); image.save(buf, "PNG")
+        out = Image.open(io.BytesIO(captcha_ocr.prepare(buf.getvalue())))
+        self.assertEqual(out.mode, "L")
+        self.assertEqual(out.size, (40, 30))                         # 10 px white margin
+        self.assertEqual(out.getpixel((13, 13)), 0)
+        self.assertEqual(out.getpixel((15, 15)), 255)
+        self.assertEqual(out.getpixel((0, 0)), 255)
+
+    def test_implausible_text_is_rejected(self):
+        engine = mock.Mock()
+        engine.classification.side_effect = ["ab", "a b-c!d1", "由"]
+        with mock.patch.object(captcha_ocr, "_get_engine", return_value=engine):
+            self.assertIsNone(captcha_ocr.read(b"x"))
+            self.assertEqual(captcha_ocr.read(b"x"), "abcd1")
+            self.assertIsNone(captcha_ocr.read(b"x"))
+
+
+@unittest.skipUnless(captcha_ocr.available(), "ddddocr not installed")
+class RealCaptchaTests(unittest.TestCase):
+    """Two real portal captchas (answers typed by the operator)."""
+
+    def test_reads_portal_captchas(self):
+        self.assertEqual(captcha_ocr.read((FIXTURES / "nic_62bXz2.png").read_bytes()), "62bXz2")
+        # Characters right; the model sometimes misses capitals (the portal then asks again).
+        self.assertEqual(captcha_ocr.read((FIXTURES / "nic_eBP5jB.png").read_bytes()).lower(), "ebp5jb")
+
+
+class SolverTests(unittest.TestCase):
+    def setUp(self):
+        self._old = core.DB_FILE
+        self._tmp = tempfile.TemporaryDirectory(prefix="bidmanager-ocr-", ignore_cleanup_errors=True)
+        core.DB_FILE = os.path.join(self._tmp.name, "ocr.db")
+        core.init_db()
+        p = mock.patch.object(captcha_ocr, "available", return_value=True)
+        p.start(); self.addCleanup(p.stop)
+
+    def tearDown(self):
+        core.DB_FILE = self._old
+        self._tmp.cleanup()
+
+    def _provider(self, name):
+        return mock.patch.object(core.ScraperBackend, "get_captcha_ai_config",
+                                 return_value={"provider": name, "api_key": "k", "model": "m", "endpoint": ""})
+
+    def test_attempt_budget(self):
+        with self._provider("manual"):
+            self.assertEqual(core.ScraperBackend.auto_captcha_attempts(3), 3)      # OCR only
+        with self._provider("gemini"):
+            self.assertEqual(core.ScraperBackend.auto_captcha_attempts(3), 6)      # OCR, then Gemini
+        core.ScraperBackend.set_setting("captcha_ocr_enabled", "false")
+        try:
+            with self._provider("gemini"):
+                self.assertEqual(core.ScraperBackend.auto_captcha_attempts(3), 3)
+        finally:  # settings are cached per process
+            core.ScraperBackend.set_setting("captcha_ocr_enabled", "true")
+
+    def test_first_tries_use_ocr_then_the_provider(self):
+        with self._provider("gemini"), \
+                mock.patch.object(captcha_ocr, "read", return_value="AB12cd") as ocr, \
+                mock.patch.object(core.ScraperBackend, "_solve_captcha_with_gemini", return_value="GEM123") as gem, \
+                mock.patch.object(core, "ensure_scraper_dependencies", return_value=True):
+            self.assertEqual(core.ScraperBackend.solve_captcha_with_ai(b"img", attempt=1), "AB12cd")
+            self.assertEqual(core.ScraperBackend.solve_captcha_with_ai(b"img", attempt=3), "AB12cd")
+            self.assertEqual(core.ScraperBackend.solve_captcha_with_ai(b"img", attempt=4), "GEM123")
+            self.assertEqual(core.ScraperBackend.solve_captcha_with_ai(b"img"), "GEM123")   # NIC caller
+        self.assertEqual(ocr.call_count, 2)
+        self.assertEqual(gem.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
