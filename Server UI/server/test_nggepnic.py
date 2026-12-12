@@ -8,10 +8,14 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import app_core as core
 from scrapers import nggepnic
+
+
+CAPTCHA_PNG = (Path(__file__).parent / "test_fixtures/captcha/nic_YTAXEP.png").read_bytes()
 
 
 def make_orgs(n):
@@ -54,7 +58,7 @@ class FakePortal:
             return FakeResponse(data={})
         if path.startswith(nggepnic.EP_CAPTCHA):
             self.captcha_fetches += 1
-            return FakeResponse(content=b"PNGIMAGE")
+            return FakeResponse(content=CAPTCHA_PNG)
         if path == nggepnic.EP_ORG_LIST:
             body = kwargs["json"]
             limit = int(body["limit"])
@@ -176,7 +180,7 @@ class NggepnicTests(unittest.TestCase):
             self.assertTrue(nggepnic.fetch_organisations(self.website_id))
         self.assertEqual(core.ScraperBackend.solve_captcha_with_ai.call_count, 3)
         self.assertEqual(manual.call_count, 1)
-        self.assertEqual(manual.call_args.args[0], b"PNGIMAGE")              # the image reaches the entry point
+        self.assertEqual(manual.call_args.args[0], CAPTCHA_PNG)              # the image reaches the entry point
         self.assertIn("Eprocure organisations", manual.call_args.kwargs["context"])
 
     def test_invalid_captcha_counts_as_attempt(self):

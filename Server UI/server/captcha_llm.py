@@ -8,6 +8,10 @@ is exactly the tested one -- the score only holds for this combination:
   * the captcha flattened onto white (the portals' PNGs are transparent) and enlarged 4x (LANCZOS);
   * the prompt in ``PROMPT``.
 
+A guarded glyph-height correction fixes case on the native 30-pixel-high NIC images when all six
+shapes match. On the same 42 labelled fixtures this raises exact answers from 24 to 29
+without regressing a previously correct answer. Other fonts/sizes keep the model's case.
+
 The model often separates characters with spaces, dots or colons, so the answer is reduced to
 letters and digits; one with the wrong length (e.g. a stray word in front) is refused.
 
@@ -74,6 +78,28 @@ def clean_answer(text, expected_length: int = 6):
     return answer if 4 <= len(answer) <= 8 else None
 
 
+def correct_case(text: str, image_bytes: bytes) -> str:
+    """Correct case only for the measured NIC font with six unambiguous shapes.
+
+    Never guess missing characters or alter digits. If segmentation/dependencies fail,
+    preserve Gemma's reading so the portal remains the final acceptance check.
+    """
+    try:
+        from PIL import Image
+        import captcha_ocr
+
+        width, height = Image.open(io.BytesIO(image_bytes)).size
+        if len(text) != 6 or height != 30 or not 100 <= width <= 160:
+            return text
+        boxes = captcha_ocr.glyph_boxes(image_bytes)
+        if len(boxes) != len(text):
+            return text
+        positions = [(x0 + x1) / 2 for x0, x1, _ in boxes]
+        return captcha_ocr.fix_case(text, image_bytes, positions)
+    except Exception:
+        return text
+
+
 def read(image_bytes: bytes, endpoint: str, model: str = DEFAULT_MODEL, timeout_s: float = 30,
          expected_length: int = 6):
     """(answer or None, note). ``note`` says why there is no answer (for the job log)."""
@@ -108,4 +134,4 @@ def read(image_bytes: bytes, endpoint: str, model: str = DEFAULT_MODEL, timeout_
     answer = clean_answer(raw, expected_length)
     if answer is None:
         return None, f"answer {raw.strip()[:30]!r} is not a {expected_length or '4-8'}-character code"
-    return answer, ""
+    return correct_case(answer, image_bytes), ""

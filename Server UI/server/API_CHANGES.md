@@ -610,3 +610,19 @@ counts toward the monthly cap; 409 no reader, 429 cap), `POST .../proposals {evi
 - The answer is reduced to letters and digits, since Gemma separates characters with spaces, dots or colons, and must be the expected length, which catches a stray word.
 - If the Mac can't be reached, the step is skipped for 5 minutes, so captchas go straight to OCR instead of waiting.
 - Log lines: `CAPTCHA read by the local LLM (try N)`, `Local LLM could not read this CAPTCHA: <why>`, `<site> captcha solved (LLM)` / `(LLM) was rejected`.
+
+
+### Gemma case correction (2026-12-12; tested, not deployed)
+- Investigation reproduced baseline exact accuracy of 24/42 labelled NIC captchas. A six-character prompt (17/42), 8x enlargement (19/42), blue-noise removal (20/42), and nearest-neighbour denoising (14/42) did not improve it. Original 4x LANCZOS preparation and prompt are retained.
+- Added guarded case correction using the existing captcha_ocr glyph-height logic. Only six-character answers with six matched shapes on native 30px-high, 100-160px-wide images are eligible. Different sizes, ambiguous segmentation, missing dependencies and processing errors preserve Gemma's answer. It never invents missing characters or changes digits.
+- Replaying the baseline readings through the implemented correction: 29/42 exact (69.0%, formerly 57.1%); no previously correct fixture regressed. This is a measured result on the existing dataset, not an independent accuracy guarantee.
+- Fresh live validation from an isolated OCI backend process: MahaTenders accepted 2/5, rejected 3/5. One accepted answer changed from V4DcpF to v4DcpF. Inference took 0.44-0.63 seconds. No OCR/manual fallback was used, and no tender records were changed.
+- Validation: 69 CAPTCHA/portal tests and 5 subtests passed. Existing OCR/AI/manual fallback remains necessary. Source is updated on the Mac; the running server still needs the normal full-rebuild deployment.
+
+
+### Invalid CAPTCHA responses and fallback diagnostics (2026-12-12; not deployed)
+- Live logs confirmed Gemma -> OCR (three attempts) -> configured cloud AI -> manual already ran. OCR is installed, available and enabled. The blank manual image and BytesIO/Pillow errors came from treating HTTP 403 HTML as CAPTCHA bytes.
+- Reproduced Eprocure HTTP 403 with the same 199-byte HTML body from both OCI and Mac: homepage, /nggepnic/, token, home content, search criteria and CAPTCHA (with/without timestamp). No session cookie was established. This is not evidence of an OCI-only block; the portal does not expose the exact reason.
+- Client.captcha_image now rejects non-200 responses and verifies/decodes image bytes before any solver/manual prompt; malformed HTTP 200 bodies also fail clearly. Existing job failure/retry handling applies. This prevents blank manual prompts but does not remove Eprocure's upstream refusal.
+- Explicit log announces transition to OCR. Regression tests verify Gemma rejection -> OCR success without manual, and manual only after Gemma and OCR fail (cloud provider set to manual in those tests).
+- Validation: 75 tests plus 9 subtests passed across test_captcha_pipeline, test_captcha_llm, test_captcha_ocr and test_nggepnic. No production code deployment or settings change.

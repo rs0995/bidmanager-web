@@ -1,0 +1,9 @@
+
+----
+2026-12-12 IST - Gemma accuracy investigation: backed up captcha_llm.py, tests and API handoff; adding guarded NIC glyph-height case correction.
+
+----
+2026-12-12 IST - Gemma: guarded NIC glyph-height case correction improves labelled exact accuracy 24/42 -> 29/42, zero correct-answer regressions. 69 tests + 5 subtests passed; live isolated OCI test accepted 2/5. Not deployed.
+
+----
+2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.

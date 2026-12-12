@@ -54,6 +54,31 @@ class CleanAndRequestTests(unittest.TestCase):
         self.assertEqual((image.mode, image.size), ("RGB", (source.width * 4, source.height * 4)))
         self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))   # transparent -> white
 
+    def test_gemma_case_is_corrected_from_matching_nic_glyphs(self):
+        for code, raw in (("CEyPSy", "cEyPSy"), ("Vb7Sk1", "Vb7sk1"),
+                          ("aLJ3Xs", "aLJ3XS"), ("y1J82h", "y1j82h"),
+                          ("y2ZZ3F", "y2zz3F")):
+            with self.subTest(code=code):
+                data = (FIXTURE.parent / f"nic_{code}.png").read_bytes()
+                with mock.patch.object(captcha_llm.requests, "post", return_value=Reply(raw)):
+                    answer, note = captcha_llm.read(data, "http://mac:11434")
+                self.assertEqual(answer, code)
+                self.assertEqual(note, "")
+
+    def test_case_correction_skips_unmatched_shapes(self):
+        data = FIXTURE.read_bytes()
+        with mock.patch("captcha_ocr.glyph_boxes", return_value=[]):
+            self.assertEqual(captcha_llm.correct_case("ytaxep", data), "ytaxep")
+
+    def test_case_correction_skips_other_image_sizes(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 60), "white").save(buf, format="PNG")
+        self.assertEqual(captcha_llm.correct_case("aBcDeF", buf.getvalue()), "aBcDeF")
+
+    def test_case_correction_failure_preserves_model_answer(self):
+        with mock.patch("captcha_ocr.glyph_boxes", side_effect=RuntimeError("unavailable")):
+            self.assertEqual(captcha_llm.correct_case("aBcDeF", FIXTURE.read_bytes()), "aBcDeF")
+
     def test_unreachable_endpoint_is_skipped_for_a_while(self):
         with mock.patch.object(captcha_llm.requests, "post", side_effect=requests.ConnectionError("no route")) as post:
             text, note = captcha_llm.read(FIXTURE.read_bytes(), "http://mac:11434")

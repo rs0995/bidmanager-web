@@ -170,6 +170,28 @@ class Client:
 
     def captcha_image(self) -> bytes:
         resp = self.request("GET", f"{EP_CAPTCHA}?cd={int(time.time() * 1000)}")
+        content_type = resp.headers.get("Content-Type", "unknown").split(";", 1)[0]
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"{self.label} CAPTCHA endpoint returned HTTP {resp.status_code} "
+                f"({content_type}); no image was available for automatic or manual solving."
+            )
+        # Some portal/session errors arrive as HTTP 200 HTML or JSON. Verify the
+        # bytes before any solver or manual prompt receives them; MIME alone is
+        # insufficient because valid PNGs may be application/octet-stream.
+        import io
+        from PIL import Image
+        try:
+            with Image.open(io.BytesIO(resp.content)) as image:
+                image.verify()
+            with Image.open(io.BytesIO(resp.content)) as image:
+                image.load()
+        except Exception as exc:
+            raise RuntimeError(
+                f"{self.label} CAPTCHA endpoint did not return a valid CAPTCHA image "
+                f"(HTTP {resp.status_code}, {content_type}, {len(resp.content)} bytes); "
+                "automatic and manual solving were not attempted."
+            ) from exc
         return resp.content
 
     def org_list(self, *, limit, offset, count, captcha=None):
@@ -361,6 +383,8 @@ def _solve_with_captcha(client: Client, context: str, call, accepted, what: str)
 
         if ai_used < auto_attempts:
             ai_used += 1
+            if ocr_attempts and ai_used == llm_attempts + 1:
+                core.log_to_gui(f"{client.label}: starting on-server OCR CAPTCHA attempts.")
             answer = core.ScraperBackend.solve_captcha_with_ai(
                 image, attempt=ai_used, llm_attempts=llm_attempts, ocr_attempts=ocr_attempts)
             source = core.ScraperBackend.captcha_attempt_source(ai_used, llm_attempts, ocr_attempts)

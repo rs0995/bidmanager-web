@@ -40,3 +40,9 @@
 ----
 2026-12-11 19:14
 - Captchas can now be read first by a local AI model (Gemma 4 on the office Mac): about half are read right on the first try. Then the on-server OCR, then your phone. Setting: captcha_llm_endpoint.
+
+----
+2026-12-12 IST - Gemma: guarded NIC glyph-height case correction improves labelled exact accuracy 24/42 -> 29/42, zero correct-answer regressions. 69 tests + 5 subtests passed; live isolated OCI test accepted 2/5. Not deployed.
+
+----
+2026-12-12 IST - Reject HTTP errors and invalid CAPTCHA bytes before solvers/manual input; add explicit OCR transition log. Eprocure returns 403 HTML from OCI and Mac, including homepage. 75 tests + 9 subtests passed. Not deployed.
